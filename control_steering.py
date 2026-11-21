@@ -68,6 +68,13 @@ state message. The loop uses that tap only when ALL of these hold:
   * it has not been tapping the same way for longer than AUTOSTEER_MAX_TAP_S.
 Otherwise steering is the D-pad's, as always. Speed is never touched.
 
+With a skate ramp on top
+------------------------
+--with-ramp starts the speed scale at WITH_RAMP_SPEED_START instead of
+SPEED_START, and says so in the state message, so camera.py leaves the rear
+camera (which the ramp covers) out of the recording. Nothing is commanded
+faster than WITH_RAMP_MAX_ERPM, the fast button included.
+
 Run:  uv run control_steering.py        (or ./control_steering.py after chmod +x)
 """
 
@@ -130,6 +137,8 @@ STICK_INVERT = False           # False = stick DOWN drives forward (old behaviou
 # Live speed adjustment: L1 = faster, L2 = slower. Scales the stick and every
 # button above except the fast one. Starts at SPEED_START each run.
 SPEED_START = 2.0              # 200% = the ERPMs above
+WITH_RAMP_SPEED_START = 1.0    # where --with-ramp starts instead (X = about 2 mph). L1 / L2 work as usual.
+WITH_RAMP_MAX_ERPM = 6200      # with --with-ramp nothing goes faster than this (about 4 mph), the fast button included
 SPEED_STEP = 0.10              # 10% per press
 SPEED_MIN = 0.10
 SPEED_MAX = 5
@@ -832,7 +841,7 @@ class AutosteerIn(threading.Thread):
 
 
 class ControlLoop(threading.Thread):
-    def __init__(self, inputs, vesc, teensy, can_ids, pad=None, checks=True, telemetry=False):
+    def __init__(self, inputs, vesc, teensy, can_ids, pad=None, checks=True, telemetry=False, with_ramp=False):
         """can_ids: {motor: None for the USB VESC, or its CAN id}. Motors not in it are skipped."""
         super().__init__(daemon=True, name="control")
         self.inputs = inputs
@@ -842,6 +851,7 @@ class ControlLoop(threading.Thread):
         self.pad = pad
         self.checks = checks
         self.telemetry = telemetry
+        self.with_ramp = with_ramp   # goes out in the state message: camera.py leaves the rear camera out of the recording
         self.stop_event = threading.Event()
         self.commanded = {m: 0.0 for m in MOTORS}
         self._ready = False          # no faults and R1 has been seen released
@@ -982,7 +992,7 @@ class ControlLoop(threading.Thread):
                "steer": steer, "jack": jack, "auto": auto,     # auto: this tick's steer is the self-steering's
                "erpm_cmd": {m: self.commanded[m] for m in self.can_ids},
                "vesc": {m: self.values(m) for m in self.can_ids},
-               "teensy": self.teensy.status}
+               "teensy": self.teensy.status, "with_ramp": self.with_ramp}
         try:
             self._sock.sendto(json.dumps(msg).encode(), STATE_ADDR)
         except OSError:
@@ -1216,6 +1226,7 @@ class Pad(threading.Thread):
 
 
 def main():
+    global MAX_ERPM
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--vesc-port", help="force the VESC serial port (default: autodetect)")
     ap.add_argument("--usb-motor", choices=MOTORS, default=USB_MOTOR,
@@ -1232,6 +1243,9 @@ def main():
                     help="skip the Teensy self-test and the VESC/Teensy telemetry checks "
                          "(the controller and VESC-link checks always apply)")
     ap.add_argument("--telemetry", action="store_true", help="print VESC status once a second")
+    ap.add_argument("--with-ramp", action="store_true",
+                    help=f"a skate ramp is mounted on top: start at {WITH_RAMP_SPEED_START:.0%}% speed instead of "
+                         f"{SPEED_START:.0%}%, go no faster than {WITH_RAMP_MAX_ERPM} ERPM, and tell camera.py not to record the rear camera (the ramp covers it)")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
 
@@ -1289,10 +1303,18 @@ def main():
 
     # ---- run ----
     inputs = SharedInputs()
+    if args.with_ramp:
+        inputs.update(lambda s: setattr(s, "speed", WITH_RAMP_SPEED_START))
+        MAX_ERPM = min(MAX_ERPM, WITH_RAMP_MAX_ERPM)
+        for b in FAST_BUTTONS:       # the fast button is not held down by MAX_ERPM, so hold it down here
+            BUTTON_ACTIONS[b] = {m: max(-MAX_ERPM, min(MAX_ERPM, v)) for m, v in BUTTON_ACTIONS[b].items()}
+        log.info("with ramp: starting at %d%% speed (X = %.0f ERPM), nothing faster than %d ERPM "
+                 "(the fast button included), rear camera not recorded",
+                 round(WITH_RAMP_SPEED_START * 100), min(MAX_ERPM, FRONT_DRIVE_RPM * WITH_RAMP_SPEED_START), MAX_ERPM)
     pad = Pad(inputs, args.controller)
     pad.start()
     loop = ControlLoop(inputs, vesc, teensy, can_ids, pad=pad,
-                       checks=not args.no_checks, telemetry=args.telemetry)
+                       checks=not args.no_checks, telemetry=args.telemetry, with_ramp=args.with_ramp)
     loop.start()
 
     stopping = threading.Event()

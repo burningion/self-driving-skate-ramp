@@ -172,6 +172,8 @@ class Recorder(threading.Thread):
             self.q.put(("frame", t, tuple(None if a is None else a.copy() for a in (color, depth, ir))))
 
     def rear(self, t, img):
+        if self._last_msg.get("with_ramp"):      # control_steering.py --with-ramp: the ramp covers this camera
+            return
         if self._reserve():
             self.q.put(("rear", t, img))
 
@@ -260,6 +262,7 @@ class Recorder(threading.Thread):
         rec = rr.RecordingStream("skate_ramp", recording_id=run)
         rec.save(os.path.join(RUN_DIR, run + ".rrd"))
         self._motors = tuple(msg.get("vesc") or ("back", "front"))
+        with_ramp = bool(msg.get("with_ramp"))   # no rear pictures in this run
         self._last_state = None
 
         # things that don't change during a run
@@ -280,7 +283,7 @@ class Recorder(threading.Thread):
                     rrb.Horizontal(rrb.Spatial2DView(origin="camera/color", name="front color"),
                                    rrb.Spatial2DView(origin="camera/ir", name="front infrared")),
                     rrb.Horizontal(rrb.Spatial2DView(origin="camera/depth", name="front depth"),
-                                   rrb.Spatial2DView(origin="camera/rear", name="rear")),
+                                   *([] if with_ramp else [rrb.Spatial2DView(origin="camera/rear", name="rear")])),
                     rrb.TextLogView(name="state", contents=["control/state", "camera/exposure"]),
                 ),
                 rrb.Vertical(
@@ -295,7 +298,7 @@ class Recorder(threading.Thread):
             ),
             collapse_panels=True))
         self.rec, self.file = rec, run + ".rrd"
-        print("recording ->", os.path.join(RUN_DIR, self.file), flush=True)
+        print("recording ->", os.path.join(RUN_DIR, self.file), "(with ramp: no rear camera)" if with_ramp else "", flush=True)
 
     def _close(self):
         if self.rec is None:
@@ -756,7 +759,9 @@ def capture():
             if REAR_CAM is not None:      # captions either side of the seam, clear of the page's overlays
                 mid = img.shape[1] // 2
                 label(img, "FRONT", mid - 8, align_right=True)
-                label(img, "REAR" if have_rear else "REAR (no camera)", mid + 8)
+                with control_lock:
+                    with_ramp = bool((control["msg"] or {}).get("with_ramp")) and time.monotonic() - control["at"] < 1.0
+                label(img, "REAR (not recorded: ramp on)" if with_ramp else "REAR" if have_rear else "REAR (no camera)", mid + 8)
             else:
                 label(img, "FRONT", img.shape[1] // 2 - 30)
 
