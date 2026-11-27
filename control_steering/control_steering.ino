@@ -183,7 +183,10 @@ void loop() {
   }
   limitsUpdate(now);
   axisUpdate(steer, now, false, false);
-  axisUpdate(jack, now, limits & FLAG_JACK_AT_TOP, limits & FLAG_JACK_AT_BOTTOM);
+  // Limit switches are still read and reported, but NOT enforced for now (the
+  // top switch circuit reads open). To enforce again, pass
+  // limits & FLAG_JACK_AT_TOP, limits & FLAG_JACK_AT_BOTTOM.
+  axisUpdate(jack, now, false, false);
 
   if (now - lastStatusMs >= STATUS_PERIOD_MS) {
     lastStatusMs = now;

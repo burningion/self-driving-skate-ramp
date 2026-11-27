@@ -73,6 +73,9 @@ relock_at = 0.0                       # after a reset from the web page: when to
 control_lock = threading.Lock()
 control = {"msg": None, "at": 0.0}    # newest state packet from control_steering.py
 
+front_shot = {"want": False, "png": None, "id": 0}   # GET /front.png: one full-size front colour picture, nothing drawn on it
+front_shot_cond = threading.Condition()
+
 stats_lock = threading.Lock()
 stats = {"video": 0, "rear": 0, "imu": 0, "h264": 0, "mjpeg": 0, "rec": 0, "rec_drop": 0}
 
@@ -735,6 +738,11 @@ def capture():
                 ir_locked = False
             recorder.frame(frame_time(color_f), img, np.asanyarray(depth_f.get_data()) if depth_f else None, ir)
             autosteer.picture(frame_time(color_f), img)
+            if front_shot["want"]:
+                ok, png = cv2.imencode(".png", img)
+                with front_shot_cond:
+                    front_shot.update(want=False, png=png.tobytes() if ok else None, id=front_shot["id"] + 1)
+                    front_shot_cond.notify_all()
             now = time.monotonic()
             if now - last_out < period:
                 continue
@@ -743,9 +751,12 @@ def capture():
                 img = cv2.cvtColor(ir, cv2.COLOR_GRAY2BGR)
             else:
                 seen = autosteer.mask       # what the self-steering takes for sidewalk, in green
+                ramp = autosteer.hidden     # what it is told is the ramp itself (ramp_mask.json), in red
                 if seen is not None and seen.shape == img.shape[:2]:
                     img = img.copy()
                     img[seen] = img[seen] * 0.6 + np.array([0, 100, 0])
+                    if ramp is not None and ramp.shape == img.shape[:2]:
+                        img[ramp] = img[ramp] * 0.6 + np.array([0, 0, 100])
             if REAR_CAM is not None:
                 back = rear_frame()
                 have_rear = back is not None
@@ -936,6 +947,16 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, "application/json", body)
         elif path == "/state":
             self._send(200, "application/json", json.dumps(control_snapshot()).encode())
+        elif path == "/front.png":
+            with front_shot_cond:
+                n = front_shot["id"]
+                front_shot["want"] = True
+                front_shot_cond.wait_for(lambda: front_shot["id"] != n, timeout=3)
+                body = front_shot["png"] if front_shot["id"] != n else None
+            if body:
+                self._send(200, "image/png", body)
+            else:
+                self._send(503, "text/plain", b"no picture from the front camera")
         elif path == "/stream":
             self._mjpeg()
         else:

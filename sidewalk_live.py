@@ -13,6 +13,12 @@ It needs a folder (camera.py: AUTOSTEER_DIR) holding
     sidewalk_net.onnx       from train_sidewalk.py
     camera_pose.json        from sidewalk_geometry.py (any recent run's)
     steering_model.json     from steering_replay.py
+and, when the ramp's own parts are in the front camera's view,
+    ramp_mask.json          {"width": 640, "height": 480, "polygons": [[[x, y], ...], ...]}
+the outlines of those parts in the picture. Nothing inside them is taken for sidewalk
+and they are never taken for a sidewalk's edge. They show in red on the live view;
+camera.py's /front.png is a clean full-size picture to draw them from. Redo it when
+the jack's driving height changes; delete it when the ramp is off.
 The first start after a new sidewalk_net.onnx takes a few minutes: the network is
 converted for this machine's GPU (sidewalk_net.engine, kept beside it).
 
@@ -45,6 +51,24 @@ WIDTHS_KEPT, WIDTHS_NEEDED = 150, 15    # the usual width is the median of the l
 CONTROL_GAP_S = 0.5         # the control loop silent for this long: start the estimate afresh
 TAP_ADDR = ("127.0.0.1", 47801)     # control_steering.py listens here for the taps (its AUTOSTEER_ADDR)
 PICTURES_STALE_S = 0.5      # no picture looked at for this long: send no taps (the driver steers)
+RAMP_MASK = "ramp_mask.json"
+RAMP_MARGIN_PX = 8          # the ramp's outlines are grown by this for the edge finding: the ramp shakes on the jack
+
+
+def ramp_hidden(folder, h, w, margin=0):
+    """ramp_mask.json -> bool (h, w), True where the ramp is in the picture. None if the folder has no such file."""
+    path = os.path.join(os.path.expanduser(folder), RAMP_MASK)
+    if not os.path.isfile(path):
+        return None
+    import cv2
+    with open(path) as f:
+        m = json.load(f)
+    scale = (w / m["width"], h / m["height"])
+    out = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(out, [np.round(np.array(p, float) * scale).astype(np.int32) for p in m["polygons"]], 1)
+    if margin:
+        out = cv2.dilate(out, np.ones((2 * margin + 1, 2 * margin + 1), np.uint8))
+    return out.astype(bool)
 
 
 class Net:
@@ -101,15 +125,28 @@ class Net:
 class Geometry:
     """A sidewalk mask -> offset from the centre line and heading, for the front camera."""
 
-    def __init__(self, pose):
+    def __init__(self, pose, folder=None):
         self.ground = Ground(**pose)
         self.top = self.ground.top_row()
         self.widths = deque(maxlen=WIDTHS_KEPT)
+        self.folder = folder                # where ramp_mask.json is, if anywhere
+        self._hidden = (None, None)         # (picture size, where the ramp is in a picture that size)
+
+    def hidden(self, shape):
+        if self._hidden[0] != shape:
+            self._hidden = (shape, ramp_hidden(self.folder, *shape, RAMP_MARGIN_PX) if self.folder else None)
+        return self._hidden[1]
+
+    def visible(self, mask):
+        """The mask without what is behind the ramp's own parts."""
+        hidden = self.hidden(mask.shape)
+        return mask if hidden is None else mask & ~hidden
 
     def measure(self, mask):
         """{"edges": 0, 1 or 2, "offset": m, "heading": rad, "width": m or None, "why": why not, if edges is 0}"""
         usual = float(np.median(self.widths)) if len(self.widths) >= WIDTHS_NEEDED else None
-        lines = pd.DataFrame([{"frame": 0, "paved_frac": float(mask.mean()), **find_edges(mask, self.top)}])
+        lines = pd.DataFrame([{"frame": 0, "paved_frac": float(mask.mean()),
+                               **find_edges(mask, self.top, self.hidden(mask.shape))}])
         with np.errstate(invalid="ignore"):
             g = to_geometry(lines, self.ground, False, usual)[0].iloc[0]
         edges, why = int(g.edges), str(g.why)
@@ -160,6 +197,7 @@ class Autosteer(threading.Thread):
         self._looked_at = -1e9              # when a picture was last looked at (with or without a result)
         self.problem = "starting"           # why it can't work, or None once it can
         self.mask = None                    # the newest mask, for drawing on the live view
+        self.hidden = None                  # where the ramp is in the picture (ramp_mask.json), for the live view
         self._lock = threading.Lock()
         self._new = threading.Condition(self._lock)
         self._picture = None                # (time, bgr) waiting to be looked at
@@ -304,6 +342,8 @@ class Autosteer(threading.Thread):
                 if pic is None or self.mode == "off":
                     continue
                 t, bgr = pic
+                if not times:
+                    self.hidden = ramp_hidden(self.folder, *bgr.shape[:2])
                 conn.send_bytes(struct.pack("<dHH", t, *bgr.shape[:2]) + bgr.tobytes())
                 if not conn.poll(3.0):
                     raise RuntimeError("the sidewalk network stopped answering")
@@ -337,18 +377,19 @@ def serve(folder, fd):
     try:
         os.nice(5)                          # the cameras and the recording go first
         onnx, pose, _ = load(folder)
-        net, geometry = Net(onnx, lambda text: print(text, flush=True)), Geometry(pose)
+        net, geometry = Net(onnx, lambda text: print(text, flush=True)), Geometry(pose, folder)
+        masked = geometry.hidden((net.h, net.w)) is not None     # also: a ramp_mask.json that can't be read stops it here
     except Exception as e:
         conn.send(("problem", str(e)))
         return
-    conn.send(("ready", onnx))
+    conn.send(("ready", onnx + (f", the ramp masked off ({RAMP_MASK})" if masked else "")))
     while True:
         try:
             data = conn.recv_bytes()
         except EOFError:
             return
         t, h, w = struct.unpack_from("<dHH", data)
-        mask = net.mask(np.frombuffer(data, np.uint8, offset=12).reshape(h, w, 3))
+        mask = geometry.visible(net.mask(np.frombuffer(data, np.uint8, offset=12).reshape(h, w, 3)))
         conn.send((geometry.measure(mask), np.packbits(mask).tobytes()))
 
 
@@ -357,7 +398,7 @@ def main():
     import cv2
     folder, run = sys.argv[1], os.path.expanduser(sys.argv[2]).rstrip("/")
     onnx, pose, _ = load(folder)
-    net, geometry = Net(onnx), Geometry(pose)
+    net, geometry = Net(onnx), Geometry(pose, folder)
     ref = pd.read_parquet(os.path.join(run, "geometry.parquet")).set_index("frame")
     rows, spent = [], []
     for frame in ref.index[::2]:

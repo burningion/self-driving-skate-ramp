@@ -174,12 +174,17 @@ def fit_line(v, u):
     return a, b, float(np.sqrt(np.mean((u[keep] - (a + b * v[keep])) ** 2))), int(keep.sum())
 
 
-def find_edges(paved, top_row):
+def find_edges(paved, top_row, hidden=None):
     """
     Follow the sidewalk up the picture from the bottom row and fit a line to each edge.
     paved: bool (H, W). Returns {"l_a", "l_b", "l_rms", "l_n", "r_a", ...} with NaN for an edge not found.
+    hidden: bool (H, W), True where something fixed to the ramp is in the way (sidewalk_live.py's
+    ramp_mask.json). Nothing there counts as sidewalk, and where the sidewalk stops against it
+    is not an edge: like the side of the picture, it only stops being visible there.
     """
     H, W = paved.shape
+    if hidden is not None:
+        paved = paved & ~hidden
     lo, hi = W / 2 - 60, W / 2 + 60                     # the sidewalk under the camera, to start from
     pts = {"l": [], "r": []}
     for v in range(H - 1, max(int(np.ceil(top_row)), 0) - 1, -ROW_STEP):
@@ -194,9 +199,9 @@ def find_edges(paved, top_row):
         lo, hi = starts[i], ends[i]
         if hi - lo < MIN_WIDTH_PX:
             break
-        if lo > BORDER_PX:
+        if lo > BORDER_PX and not (hidden is not None and hidden[v, lo - 1]):
             pts["l"].append((v, lo))
-        if hi < W - 1 - BORDER_PX:
+        if hi < W - 1 - BORDER_PX and not (hidden is not None and hidden[v, hi + 1]):
             pts["r"].append((v, hi))
     out = {}
     for side, p in pts.items():
