@@ -28,13 +28,11 @@ The raising and lowering of the jack works in the same way as the linear actuato
 
 ## Communication and Control
 
-To control the self driving skate ramp, I use a [PlayStation 4 controller](https://amzn.to/40ngJ3C).
+To control the self driving skate ramp, I use a RadioMaster Pocket radio with an ExpressLRS receiver, wired to the Jetson through a USB serial adapter.
 
-I originally used the great [pyPS4Controller](https://github.com/ArturSpirin/pyPS4Controller) library, but it only reports button and stick changes, so I couldn't tell when the controller had gone out of range. I now read the controller's raw HID reports directly, which arrive continuously and double as a heartbeat.
+I originally used a PlayStation 4 controller over Bluetooth. The radio has far more range, and the receiver's CRSF stream arrives continuously and carries the link quality, so it doubles as a heartbeat: I can tell when the transmitter has gone out of range.
 
 Similarly, I started with the PyVESC library, but now encode and parse the VESC protocol myself. A 50 Hz control loop sends the commands and a separate thread reads the replies, with short timeouts so nothing blocks.
-
-Pairing the controller with Linux over Bluetooth can be a challenge. The Jetson Orin Nano has a built in bluetooth module supported by Linux, but you'll need to use the `bluetoothctl` tool to pair. Instructions are in the [`ps4-controller.md`](https://github.com/burningion/self-driving-skate-ramp/blob/main/ps4-controller.md) file.
 
 ## What's Next
 

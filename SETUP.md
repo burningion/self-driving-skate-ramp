@@ -10,7 +10,7 @@ Python 3.12), run headless over Tailscale.
 |---|---|---|
 | `mediamtx` | Serves the live video over WebRTC / RTSP | systemd user service, at boot |
 | `camera.py` | Reads the RealSense (front) and the USB webcam (rear), feeds the live view, serves the phone page, records runs | systemd user service (`skate-camera`), at boot |
-| `control_steering.py` | PS4 controller -> VESCs + Teensy. The only thing that moves the ramp | by hand, each session |
+| `control_steering.py` | RadioMaster Pocket (ExpressLRS) -> VESCs + Teensy. The only thing that moves the ramp | by hand, each session |
 | Teensy firmware | Drives the steering and jack relays, with its own watchdog | flashed once |
 
 Recording is started by hand: with `control_steering.py` running, tap
@@ -32,8 +32,12 @@ top of `camera.py` records every session from the moment
 - Teensy 3.2 on USB. Relay pins: A9 steer right, A8 steer left, A6 jack up, A7 jack down.
   Jack limit switches (normally closed, in series): GND - top switch - pin 3 -
   bottom switch - pin 1.
-- PS4 controller (DualShock 4), over USB or Bluetooth. Pairing notes are in
-  [`ps4-controller.md`](ps4-controller.md).
+- RadioMaster Pocket (ExpressLRS) and an ExpressLRS receiver bound to it. The
+  receiver is on a 3.3 V USB serial adapter (an FT232R here): receiver TX ->
+  adapter RX, receiver RX -> adapter TX, 5 V and GND. It talks CRSF at 420000 baud.
+  On the transmitter, put a momentary switch (SE) on channel 5: that is the
+  dead-man switch, and a latching switch on channel 6: the cruise switch.
+  Channels 1-4 are the sticks (AETR, the default).
 
 ## 1. Prerequisites
 
@@ -65,11 +69,9 @@ Install these first. The repo is expected at
 
 ## 2. Device permissions
 
-One udev file covers flashing the Teensy without root, keeping ModemManager
-away from the Teensy and VESC serial ports, and letting the control script
-read the controller's raw HID reports. That is the only way it reads the
-controller (buttons, stick, and the "still in range" check), so without this
-rule it reports "controller not connected".
+One udev file covers flashing the Teensy without root and keeping ModemManager
+away from the Teensy and VESC serial ports. The serial ports themselves
+(VESC, Teensy, radio receiver) need you to be in the `dialout` group.
 
 ```
 sudo cp udev/99-skate-ramp.rules /etc/udev/rules.d/
@@ -121,8 +123,14 @@ Set these in VESC Tool, on both VESCs:
   brake current. This is what stops the motors if the Jetson dies. With the
   brake current at 0 the motors coast instead of braking.
 
-`uv run control_steering.py --detect` prints which VESCs, Teensy and
-controller it finds, then exits without moving anything.
+`uv run control_steering.py --detect` prints which VESCs, Teensy and radio
+receiver it finds, and whether the receiver hears the transmitter, then exits
+without moving anything.
+
+`uv run control_steering.py --radio-monitor` prints the channels the receiver
+is sending and what each would do, live, without touching the VESCs or the
+Teensy. Use it to check the wiring and which switch is on which channel; the
+channel numbers are `RC_CH_*` at the top of the script.
 
 ## 6. Services
 
@@ -162,13 +170,20 @@ uv run control_steering.py --telemetry
 
 At startup it finds the hardware and tests the Teensy's watchdog. Then:
 
-- **READY**: hold R1, with nothing else pressed, to arm.
-- **ARMED**: stick or face buttons drive, D-pad left/right steers, D-pad
-  up/down moves the jack, L1/L2 change the speed scale. Release R1 to stop.
-  X is slow forwards and circle is fast forwards (about 8 mph, reached over
-  3 s, and not changed by L1/L2); square and triangle are slow backwards.
-- **FAULT**: the log says why (controller lost, VESC link or telemetry lost,
-  VESC fault, Teensy silent). Fix it, release R1, and arm again.
+- **READY**: hold the arm switch (channel 5), with the right stick centred and the cruise switch off, to arm.
+- **ARMED**: the right stick drives (up/down, proportional) and steers
+  (left/right). The left stick's up/down sets the top speed, which is what a
+  full push of the right stick gives: about 0.4 mph at the bottom, about 8 mph
+  at the top (reached gently, over 3 s). Backwards stops at about 4 mph.
+  The left stick's left/right lowers/raises the jack. Release the arm switch to stop.
+  The cruise switch (channel 6, on = fully up) drives forwards at the top speed
+  while the right stick is centred, which is how to drive with the self-steering
+  on: arm, switch cruise on, set the speed with the left stick. Moving the right
+  stick takes over; cruise off or the arm switch released stops. It has to be
+  off to arm.
+- **FAULT**: the log says why (transmitter off or out of range, receiver
+  unplugged, VESC link or telemetry lost, VESC fault, Teensy silent). Fix it,
+  release the arm switch, and arm again.
 
 One continuous steering push is cut off after 3 seconds, because the
 actuator has no limit switches. Release and press again to keep going.
@@ -556,9 +571,9 @@ takes for sidewalk is tinted green. To check the files against a recorded run:
 ### Letting it steer
 
 "ON" on the web page sends its taps to `control_steering.py` (restart that after pulling, so it
-listens for them). The control loop uses a tap only while R1 is held and a motor is being driven,
-and never while the D-pad is steering: a tap from the driver wins, and keeps the self-steering
-out for a second after. Releasing R1 stops everything, as always. Speed is never touched.
+listens for them). The control loop uses a tap only while the arm switch is held and a motor is being driven,
+and never while the stick is steering: a tap from the driver wins, and keeps the self-steering
+out for a second after. Releasing the arm switch stops everything, as always. Speed is never touched.
 
 It goes back to "shadow" by itself when `control_steering.py` stops or `camera.py` restarts, so
 ON has to be pressed again each session. The status box says STEERING while its taps are in use.

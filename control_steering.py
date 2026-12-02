@@ -6,12 +6,13 @@
 # ]
 # ///
 """
-Ramp controller: PS4 controller -> two VESCs + Teensy actuator board.
+Ramp controller: RadioMaster Pocket (ExpressLRS) -> two VESCs + Teensy actuator board.
 
 Hardware layout
 ---------------
   Jetson --USB--> back VESC --CAN--> front VESC      (set by USB_MOTOR / --usb-motor)
   Jetson --USB--> Teensy (actuators, U/D/L/R)
+  Jetson --USB--> serial adapter --> ExpressLRS receiver (CRSF, 420000 baud)
 
 The CAN-only VESC is commanded through the USB one (COMM_FORWARD_CAN), so it
 only needs the one CAN link between the two VESCs.
@@ -21,31 +22,41 @@ Autodetection (on startup)
   * VESC:     probes USB serial ports for a VESC (asks for its firmware version)
   * CAN VESC: asks the USB VESC to ping its CAN bus and uses the VESC it finds
   * Teensy:   USB vendor ID 0x16C0 (PJRC), else the one leftover serial port
-  * Controller: the first DualShock 4's raw HID device (/dev/hidraw*)
+  * Radio:    the one USB serial adapter that is neither a VESC nor a Teensy
 Any of these can be forced with command-line options. Use --detect to just
 print what was found and exit.
 
 How the control works
 ---------------------
-* The controller thread ONLY records what is being held.
+* The radio thread ONLY records where the sticks and switches are.
 * A control loop runs at CONTROL_HZ and every tick computes the target speed,
   ramps toward it, and sends it to both VESCs (a steady stream, so the VESC's
   own timeout acts as a watchdog if this script dies).
-* X drives forwards slowly and circle fast (FAST_ERPM, about 8 mph, reached over
-  FAST_RAMP_S); square and triangle drive backwards slowly.
-* L1 / L2 raise / lower the speed of everything but the fast button in 10% steps.
-* R1 is a dead-man switch. Releasing it stops everything immediately.
+* The right stick drives: up / down is forwards / backwards (proportional),
+  left / right steers.
+* The left stick's up / down (the one that stays where it is put) sets the top
+  speed: what a full push of the right stick gives, from SPEED_MIN_ERPM at the
+  bottom to SPEED_MAX_ERPM (about 8 mph) at the top. Backwards is never faster
+  than REVERSE_MAX_ERPM. Its left / right lowers / raises the jack.
+* The cruise switch (channel 6) drives forwards at the top speed for as long
+  as it is on and the right stick is centred, so the self-steering can be
+  left to steer. Moving the stick takes over; off, or letting go of the arm
+  switch, stops. It has to be off to arm.
+* The arm switch (channel 5) is a dead-man switch. Letting go of it stops
+  everything immediately. Put a momentary switch on it (SE on the Pocket).
+The channel numbers are RC_CH_* below; --radio-monitor shows what arrives.
 
 Arming and faults
 -----------------
 Every tick the loop is in one of four states:
 
-  FAULT    something is wrong (listed in the log): controller gone or out of
-           range, VESC link/telemetry lost, a VESC fault code, Teensy silent.
-  REARM    the fault cleared but R1 is still held: release it.
-  READY    all good, R1 released.
-  ARMED    R1 held. Only reachable from READY, and only if nothing else is
-           pressed at the moment R1 goes down.
+  FAULT    something is wrong (listed in the log): receiver unplugged,
+           transmitter off or out of range, VESC link/telemetry lost, a VESC
+           fault code, Teensy silent.
+  REARM    the fault cleared but the arm switch is still held: release it.
+  READY    all good, arm switch released.
+  ARMED    arm switch held. Only reachable from READY, and only if the right
+           stick and the jack are centred and the cruise switch is off.
 
 Only ARMED moves anything. The Teensy has its own watchdog (outputs drop if
 this script stops talking to it) which is tested at startup, and the VESCs
@@ -60,40 +71,34 @@ Self-steering
 camera.py can steer (see sidewalk_live.py): when "autosteer" is switched on in
 its web page it sends a steering tap (-1, 0, +1) to AUTOSTEER_ADDR after every
 state message. The loop uses that tap only when ALL of these hold:
-  * ARMED (R1 held), and a motor is being driven;
-  * the D-pad is not steering: a tap from the driver always wins, and keeps
+  * ARMED (arm switch held), and a motor is being driven;
+  * the stick is not steering: a tap from the driver always wins, and keeps
     the self-steering out for AUTOSTEER_HOLDOFF_S after it is released;
   * the newest message is younger than AUTOSTEER_STALE_S and says it is for
     the state message this loop sent on its last tick or the one before;
   * it has not been tapping the same way for longer than AUTOSTEER_MAX_TAP_S.
-Otherwise steering is the D-pad's, as always. Speed is never touched.
+Otherwise steering is the stick's, as always. Speed is never touched.
 
 With a skate ramp on top
 ------------------------
---with-ramp starts the speed scale at WITH_RAMP_SPEED_START instead of
-SPEED_START, and says so in the state message, so camera.py leaves the rear
-camera (which the ramp covers) out of the recording. Nothing is commanded
-faster than WITH_RAMP_MAX_ERPM, the fast button included.
+--with-ramp makes the top of the speed lever WITH_RAMP_MAX_ERPM instead of
+SPEED_MAX_ERPM, and says so in the state message, so camera.py leaves the rear
+camera (which the ramp covers) out of the recording.
 
 Run:  uv run control_steering.py        (or ./control_steering.py after chmod +x)
 """
 
 import argparse
-import fcntl
-import glob
 import json
 import logging
 import os
 import queue
-import re
-import select
 import signal
 import socket
 import struct
 import threading
 import time
-import zlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 log = logging.getLogger("ramp")
 
@@ -108,41 +113,28 @@ MOTORS = ("front", "back")
 USB_MOTOR = "back"
 
 # Speeds are ERPM (electrical RPM), the same units pyvesc's set_rpm used.
-FRONT_DRIVE_RPM = 3100
-BACK_DRIVE_RPM = 2900
-FRONT_SPIN_RPM = 3300
-BACK_SPIN_RPM = 3300
+# 12000 ERPM is about 8 mph (3.7 m/s at the fitted 3.05e-4 m/s per ERPM).
+MPH_PER_ERPM = 3.05e-4 * 2.237
+DRIVE_ERPM = 3100              # "speed" in the state message is the top speed as a multiple of this
+SPEED_MIN_ERPM = 600           # full stick with the speed lever at the bottom
+SPEED_MAX_ERPM = 12000         # ... and at the top
+WITH_RAMP_MAX_ERPM = 6200      # the top of the lever with --with-ramp (about 4 mph)
+REVERSE_MAX_ERPM = 6200        # backwards is never faster than this, wherever the lever is
+GENTLE_ABOVE_ERPM = 9000       # speeding up towards anything faster than this ...
+GENTLE_ERPM_PER_S = 4000       # ... is done this gently (0 to 12000 in 3 s). Slowing down uses RAMP_ERPM_PER_S, as everything does.
 
-# The fast button: a fixed speed, not scaled by L1/L2 and not held down by MAX_ERPM,
-# reached gently. 12000 ERPM is about 8 mph (3.7 m/s at the fitted 3.05e-4 m/s per ERPM).
-FAST_ERPM = 12000
-FAST_RAMP_S = 3.0              # 0 to FAST_ERPM takes this long. Slowing down uses RAMP_ERPM_PER_S, as everything does.
-FAST_BUTTONS = ("circle",)
-
-# What each face button does. If several are held, the most recently pressed
-# wins. X is slow forwards and circle is fast forwards; square and triangle are
-# slow backwards. Swap in BACK_DRIVE_RPM / *_SPIN_RPM here if you want them.
-BUTTON_ACTIONS = {
-    "x":        {"front": FRONT_DRIVE_RPM,  "back": FRONT_DRIVE_RPM},
-    "circle":   {"front": FAST_ERPM,        "back": FAST_ERPM},
-    "square":   {"front": -FRONT_DRIVE_RPM, "back": -FRONT_DRIVE_RPM},
-    "triangle": {"front": -FRONT_DRIVE_RPM, "back": -FRONT_DRIVE_RPM},
-}
-
-# Left stick (vertical) = proportional speed when no face button is held.
-STICK_MAX_RPM = {"front": FRONT_DRIVE_RPM, "back": FRONT_DRIVE_RPM}
-STICK_DEADZONE = 0.12          # fraction of full travel
-STICK_INVERT = False           # False = stick DOWN drives forward (old behaviour)
-
-# Live speed adjustment: L1 = faster, L2 = slower. Scales the stick and every
-# button above except the fast one. Starts at SPEED_START each run.
-SPEED_START = 2.0              # 200% = the ERPMs above
-WITH_RAMP_SPEED_START = 1.0    # where --with-ramp starts instead (X = about 2 mph). L1 / L2 work as usual.
-WITH_RAMP_MAX_ERPM = 6200      # with --with-ramp nothing goes faster than this (about 4 mph), the fast button included
-SPEED_STEP = 0.10              # 10% per press
-SPEED_MIN = 0.10
-SPEED_MAX = 5
-MAX_ERPM = 9000                # hard ceiling on any scaled command, whatever the speed setting (the fast button has its own)
+# Which radio channel does what (1-based, as the transmitter's mixer numbers them).
+# These are the Pocket's defaults (mode 2, AETR). Check with --radio-monitor.
+RC_CH_STEER = 1                # right stick left / right
+RC_CH_DRIVE = 2                # right stick up / down: up = forwards
+RC_CH_SPEED = 3                # left stick up / down (no spring): top speed
+RC_CH_JACK = 4                 # left stick left / right: right = jack up
+RC_CH_ARM = 5                  # dead-man switch: high = held. ExpressLRS sends channel 5 in every packet.
+RC_CH_CRUISE = 6               # cruise switch: high = drive forwards at the top speed (a 3-position switch: only fully up counts)
+RC_INVERT = set()              # channels that work backwards, e.g. {2}
+STICK_DEADZONE = 0.12          # drive stick: fraction of full travel
+RC_ON_AT = 0.5                 # steer / jack: the stick switches them on this far out ...
+RC_OFF_AT = 0.35               # ... and off again when it comes back to here
 
 CONTROL_HZ = 50                # VESC App timeout should be ~10x this period (250-500 ms)
 RAMP_ERPM_PER_S = 8000         # accel/decel limit; 0..3100 in ~0.4 s. None = no ramp.
@@ -158,7 +150,7 @@ TEENSY_FW_VERSION = 3          # must match FW_VERSION in control_steering.ino
 TEENSY_HEARTBEAT_TIMEOUT_S = 0.25   # must match HEARTBEAT_TIMEOUT_MS in the firmware
 
 TELEMETRY_STALE_S = 0.5        # VESC / Teensy status older than this is a fault
-CONTROLLER_STALE_S = 0.3       # controller report stream silent this long = out of range
+CONTROLLER_STALE_S = 0.3       # no channels from the receiver for this long = transmitter off or out of range
 
 STATE_ADDR = ("127.0.0.1", 47800)   # loop state goes here as JSON over UDP, every tick
 
@@ -325,7 +317,7 @@ class VescUsb:
         except Exception:
             return False
         self.reconnects += 1
-        log.warning("VESC USB link restored on %s (re-arm with R1 to continue)", self.path)
+        log.warning("VESC USB link restored on %s (re-arm to continue)", self.path)
         return True
 
     def _read_loop(self):
@@ -726,13 +718,13 @@ class _FakePort:
 
 @dataclass
 class Inputs:
-    connected: bool = False
-    safety: bool = False                       # R1 held
-    held: list = field(default_factory=list)   # face buttons, most recent last
+    connected: bool = False                    # the receiver's serial port is open
+    safety: bool = False                       # arm switch held
     stick: float = 0.0                         # -1..1 after deadzone, + = forward
-    vertical: int = 0                          # D-pad: +1 up, -1 down
-    horizontal: int = 0                        # D-pad: +1 right, -1 left
-    speed: float = SPEED_START                 # live speed scale (L1/L2)
+    vertical: int = 0                          # jack: +1 up, -1 down
+    horizontal: int = 0                        # steering: +1 right, -1 left
+    cruise: bool = False                       # cruise switch on
+    speed: float = SPEED_MIN_ERPM / DRIVE_ERPM # top speed (speed lever), as a multiple of DRIVE_ERPM
 
 
 class SharedInputs:
@@ -747,7 +739,7 @@ class SharedInputs:
     def snapshot(self):
         with self._lock:
             s = self._s
-            return Inputs(s.connected, s.safety, list(s.held), s.stick, s.vertical, s.horizontal, s.speed)
+            return Inputs(s.connected, s.safety, s.stick, s.vertical, s.horizontal, s.cruise, s.speed)
 
 
 def apply_deadzone(x):
@@ -764,30 +756,21 @@ def apply_deadzone(x):
 
 
 def is_neutral(s):
-    return not (s.held or s.stick or s.vertical or s.horizontal)
+    return not (s.stick or s.vertical or s.horizontal or s.cruise)
 
 
 def compute_targets(s):
-    """What the inputs ask for while armed: ({motor: erpm}, steer, jack, the fast button is what is asking)."""
-    if s.held and s.held[-1] in FAST_BUTTONS:
-        rpm = {m: 0 for m in MOTORS}
-        rpm.update(BUTTON_ACTIONS[s.held[-1]])
-        return rpm, s.horizontal, s.vertical, True
-    if s.held:
-        rpm = {m: 0 for m in MOTORS}
-        rpm.update(BUTTON_ACTIONS[s.held[-1]])
-    elif s.stick:
-        rpm = {m: s.stick * STICK_MAX_RPM.get(m, 0) for m in MOTORS}
-    else:
-        rpm = {m: 0 for m in MOTORS}
-    rpm = {m: max(-MAX_ERPM, min(MAX_ERPM, v * s.speed)) for m, v in rpm.items()}
-    return rpm, s.horizontal, s.vertical, False     # steer: +1 right; jack: +1 up
+    """What the inputs ask for while armed: ({motor: erpm}, steer, jack)."""
+    top = s.speed * DRIVE_ERPM
+    stick = s.stick or (1.0 if s.cruise else 0.0)       # the stick wins over the cruise switch
+    erpm = max(-min(top, REVERSE_MAX_ERPM), stick * top)
+    return {m: erpm for m in MOTORS}, s.horizontal, s.vertical     # steer: +1 right; jack: +1 up
 
 
-def ramp_step(commanded, target, fast, max_delta):
-    """The most a command may change in one tick: less while the fast button is speeding the motor up."""
-    if fast and abs(target) > abs(commanded) and target * commanded >= 0:
-        gentle = abs(FAST_ERPM) / FAST_RAMP_S / CONTROL_HZ
+def ramp_step(commanded, target, max_delta):
+    """The most a command may change in one tick: less while speeding up towards something fast."""
+    if abs(target) > GENTLE_ABOVE_ERPM and abs(target) > abs(commanded) and target * commanded >= 0:
+        gentle = GENTLE_ERPM_PER_S / CONTROL_HZ
         return gentle if max_delta is None else min(gentle, max_delta)
     return max_delta
 
@@ -841,20 +824,20 @@ class AutosteerIn(threading.Thread):
 
 
 class ControlLoop(threading.Thread):
-    def __init__(self, inputs, vesc, teensy, can_ids, pad=None, checks=True, telemetry=False, with_ramp=False):
+    def __init__(self, inputs, vesc, teensy, can_ids, radio=None, checks=True, telemetry=False, with_ramp=False):
         """can_ids: {motor: None for the USB VESC, or its CAN id}. Motors not in it are skipped."""
         super().__init__(daemon=True, name="control")
         self.inputs = inputs
         self.vesc = vesc
         self.teensy = teensy
         self.can_ids = can_ids
-        self.pad = pad
+        self.radio = radio
         self.checks = checks
         self.telemetry = telemetry
         self.with_ramp = with_ramp   # goes out in the state message: camera.py leaves the rear camera out of the recording
         self.stop_event = threading.Event()
         self.commanded = {m: 0.0 for m in MOTORS}
-        self._ready = False          # no faults and R1 has been seen released
+        self._ready = False          # no faults and the arm switch has been seen released
         self._armed = False
         self._last_report = None
         self._seen_reconnects = vesc.reconnects
@@ -902,9 +885,9 @@ class ControlLoop(threading.Thread):
     def faults(self, s):
         out = []
         if not s.connected:
-            out.append("controller not connected")
-        elif self.pad and self.pad.stale():
-            out.append("controller signal lost")
+            out.append("radio receiver not connected")
+        elif self.radio and self.radio.stale():
+            out.append("radio signal lost (transmitter off or out of range)")
         if not self.vesc.connected:
             out.append("VESC USB link down")
         elif self.vesc.reconnects != self._seen_reconnects:
@@ -932,10 +915,10 @@ class ControlLoop(threading.Thread):
         elif self._ready and not self._armed and is_neutral(s):
             self._armed = True
 
-        auto, fast = None, False
+        auto = None
         if self._armed:
             state = "ARMED"
-            targets, steer, jack, fast = compute_targets(s)
+            targets, steer, jack = compute_targets(s)
             now = time.monotonic()
             if steer:
                 self._manual_at = now
@@ -953,9 +936,9 @@ class ControlLoop(threading.Thread):
                 state = "READY"
 
         report = {"FAULT": "FAULT: " + "; ".join(faults),
-                  "REARM": "REARM: release R1",
-                  "READY": "READY: let go of everything else, then hold R1" if s.safety
-                           else "READY (hold R1 to arm)",
+                  "REARM": "REARM: release the arm switch",
+                  "READY": "READY: centre the right stick and the jack, cruise switch off, then hold the arm switch" if s.safety
+                           else "READY (hold the arm switch to arm)",
                   "ARMED": "ARMED"}[state]
         if report != self._last_report:
             log.info("%s", report)
@@ -964,14 +947,14 @@ class ControlLoop(threading.Thread):
         for m, can_id in self.can_ids.items():
             if self._armed:
                 self.commanded[m] = step_toward(self.commanded[m], targets[m],
-                                                ramp_step(self.commanded[m], targets[m], fast, max_delta))
+                                                ramp_step(self.commanded[m], targets[m], max_delta))
             else:
                 self.commanded[m] = 0.0                    # stop now, no ramp
             self._send_motor(can_id, self.commanded[m])
 
         if (auto is not None) != self._auto_on:
             self._auto_on = auto is not None
-            log.info("steering: %s", "self-steering" if self._auto_on else "D-pad")
+            log.info("steering: %s", "self-steering" if self._auto_on else "stick")
         self.teensy.send(steer, jack)
 
         # Ask one VESC per tick for its values (each gets polled at CONTROL_HZ / n).
@@ -988,7 +971,8 @@ class ControlLoop(threading.Thread):
     def _publish(self, state, faults, s, steer, jack, auto):
         self._seq += 1
         msg = {"t": time.time(), "seq": self._seq, "state": state, "faults": faults,
-               "r1": s.safety, "stick": s.stick, "held": s.held, "speed": s.speed,
+               "r1": s.safety, "stick": s.stick, "cruise": s.cruise, "speed": s.speed,       # r1: the arm switch (the name the recordings use)
+               "radio": self.radio.link if self.radio else None,
                "steer": steer, "jack": jack, "auto": auto,     # auto: this tick's steer is the self-steering's
                "erpm_cmd": {m: self.commanded[m] for m in self.can_ids},
                "vesc": {m: self.values(m) for m in self.can_ids},
@@ -1012,6 +996,8 @@ class ControlLoop(threading.Thread):
         now = time.monotonic()
         recent = [v for t, v in self.vesc.values.values() if now - t < 2.5]
         parts = []
+        if self.radio and self.radio.link:
+            parts.append("radio LQ %(lq)d%% %(rssi)d dBm" % self.radio.link)
         for m in self.can_ids:
             parts.append(f"{m}: cmd {self.commanded[m]:+6.0f}")
         for v in recent:
@@ -1034,191 +1020,197 @@ class ControlLoop(threading.Thread):
             time.sleep(0.01)
 
 # =============================================================================
-# PS4 controller -> shared inputs
+# Radio (ExpressLRS receiver, CRSF over serial) -> shared inputs
 # =============================================================================
 
-def HIDIOCGFEATURE(length):
-    """ioctl number for "read a feature report of up to `length` bytes" on a hidraw device."""
-    return (3 << 30) | (length << 16) | (ord("H") << 8) | 0x07
+CRSF_BAUD = 420000
+CRSF_ADDRESSES = (0xC8, 0xEA, 0xEE, 0xEC)      # first byte of a frame: who it is for
+CRSF_RC_CHANNELS = 0x16
+CRSF_LINK_STATS = 0x14
+CRSF_MID, CRSF_HALF = 992, 820                 # channel value at centre, and centre to either end
 
 
-DS4_HID_ID = re.compile(r"HID_ID=\w+:0000054C:0000(05C4|09CC|0BA0)\b", re.I)   # DS4 v1, v2, Sony USB dongle
-FACE_BITS = {"square": 0x10, "x": 0x20, "circle": 0x40, "triangle": 0x80}
-HAT_UP, HAT_RIGHT, HAT_DOWN, HAT_LEFT = (7, 0, 1), (1, 2, 3), (3, 4, 5), (5, 6, 7)
+def crsf_crc(data):
+    crc = 0
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0xD5) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+    return crc
 
 
-def find_pad(forced=None):
-    """The hidraw device of the first DualShock 4 (USB or Bluetooth), or None."""
+def parse_crsf(buf):
+    """Consumes complete CRSF frames from a bytearray; returns [(type, payload)], resyncing on garbage."""
+    out = []
+    while len(buf) >= 4:
+        n = buf[1]                                # bytes after the length byte: type + payload + crc
+        if buf[0] not in CRSF_ADDRESSES or not 2 <= n <= 62:
+            del buf[0]
+            continue
+        if len(buf) < n + 2:
+            break
+        if crsf_crc(buf[2:n + 1]) != buf[n + 1]:
+            del buf[0]                            # false start; resync
+            continue
+        out.append((buf[2], bytes(buf[3:n + 1])))
+        del buf[:n + 2]
+    return out
+
+
+def crsf_channels(payload):
+    """The 16 channels of an RC frame, each -1..1 (0 = centre)."""
+    bits = int.from_bytes(payload, "little")
+    return [max(-1.0, min(1.0, (((bits >> (11 * i)) & 0x7FF) - CRSF_MID) / CRSF_HALF)) for i in range(16)]
+
+
+def three_way(x, prev):
+    """A stick axis as a -1 / 0 / +1 switch. Past RC_ON_AT switches it on; it stays on until back inside RC_OFF_AT."""
+    if x > (RC_OFF_AT if prev > 0 else RC_ON_AT):
+        return 1
+    if x < -(RC_OFF_AT if prev < 0 else RC_ON_AT):
+        return -1
+    return 0
+
+
+def find_radio(ports, forced=None):
+    """The receiver's serial port: the one USB serial adapter that is neither a VESC nor a Teensy."""
     if forced:
-        return forced
-    for uevent in sorted(glob.glob("/sys/class/hidraw/hidraw*/device/uevent")):
-        try:
-            with open(uevent) as f:
-                if DS4_HID_ID.search(f.read()):
-                    return "/dev/" + uevent.split("/")[4]
-        except OSError:
-            pass
-    return None
+        return next((p for p in ports if p.device == forced), _FakePort(forced))
+    others = [p for p in ports if p.vid != PJRC_VID and (p.vid, p.pid) != STM32_VCP]
+    return others[0] if len(others) == 1 else None
 
 
-def pad_controls(report):
+class Radio(threading.Thread):
     """
-    The 9 control bytes of a DS4 input report (sticks, buttons, triggers), or
-    None if it isn't one or is corrupt. Same layout whichever way it arrives:
-      USB                 report 0x01, 64 bytes, controls at [1:10]
-      Bluetooth, basic    report 0x01, 10 bytes, controls at [1:10]
-      Bluetooth, full     report 0x11, 78 bytes, controls at [3:12], CRC32 at the end
-    """
-    if len(report) == 78 and report[0] == 0x11:
-        if zlib.crc32(b"\xa1" + report[:74]) != int.from_bytes(report[74:], "little"):
-            return None
-        return report[3:12]
-    if len(report) in (10, 64) and report[0] == 0x01:
-        return report[1:10]
-    return None
+    Reads the receiver's CRSF stream and keeps the shared inputs up to date.
 
-
-def change_speed(s, direction):
-    new = round(min(SPEED_MAX, max(SPEED_MIN, s.speed + direction * SPEED_STEP)), 2)
-    if new == s.speed:
-        log.info("speed already at %s (%d%%)", "max" if direction > 0 else "min", round(new * 100))
-        return
-    s.speed = new
-    x = BUTTON_ACTIONS["x"]
-    log.info("speed %d%%  (X = %s ERPM)", round(new * 100),
-             ", ".join(f"{m} {min(MAX_ERPM, abs(v) * new):.0f}" for m, v in x.items()))
-
-
-class Pad(threading.Thread):
-    """
-    Reads the controller's raw HID reports (hidraw) and keeps the shared
-    inputs up to date.
-
-    Raw reports rather than /dev/input/js*, because the joystick interface
-    only reports changes: if the radio link drops while R1 is held, nothing
-    says so. A DS4 sends raw reports continuously (hundreds a second) whether
-    or not anything changed, so silence means it is out of reach -- stale().
-
-    Over Bluetooth the controller starts in a basic mode that also only
-    reports changes. Reading feature report 0x02 switches it to full reports
-    until it disconnects. (The kernel's Sony drivers do that themselves, but
-    the Jetson kernel doesn't have them; once switched, /dev/input/js* goes
-    quiet under the generic driver, which is the other reason not to use it.)
-
-    Needs read access to the hidraw device (udev/99-skate-ramp.rules).
+    The receiver sends the channels continuously while it hears the
+    transmitter, and stops (or reports a link quality of 0, if it is set to
+    keep sending its failsafe positions) when it doesn't. Either one is
+    stale(): the transmitter is off or out of range.
     """
 
-    def __init__(self, inputs, path=None):
-        super().__init__(daemon=True, name="pad")
+    def __init__(self, inputs, port, usb_serial=None):
+        super().__init__(daemon=True, name="radio")
+        import serial
+        self._serial_mod = serial
         self.inputs = inputs
-        self.forced = path
+        self.port = port
+        self.usb_serial = usb_serial
+        self.channels = None         # newest channels, -1..1
+        self.link = None             # newest link statistics: {"lq": %, "rssi": dBm}
         self._open = False
-        self._last = 0.0
+        self._linked = True          # False while the receiver says its link quality is 0
+        self._last = 0.0             # when the last good channels frame arrived
         self._warned = False
-        self._prev = None            # (stick byte, d-pad + face byte, shoulder bits) last applied
-        self._down = set()           # buttons down in the last report
+        self._steer = self._jack = 0
+        self._top = None
 
     def stale(self):
-        """Device is there but has gone silent: out of range, or its battery died."""
+        """Receiver is there but the transmitter isn't being heard."""
         return self._open and time.monotonic() - self._last > CONTROLLER_STALE_S
+
+    def _resolve(self):
+        if self.usb_serial:
+            for p in serial_ports():
+                if p.serial_number == self.usb_serial:
+                    return p.device          # the port name can change after a replug
+        return self.port
 
     def run(self):
         while True:
-            path = find_pad(self.forced)
-            fd = None
-            if path:
-                try:
-                    fd = os.open(path, os.O_RDONLY)
-                except PermissionError:
-                    if not self._warned:
-                        self._warned = True
-                        log.error("can't read the controller at %s. Install udev/99-skate-ramp.rules.", path)
-                except OSError:
-                    pass
-            if fd is None:
+            try:
+                self.port = self._resolve()
+                ser = self._serial_mod.Serial(self.port, CRSF_BAUD, timeout=0.2)
+            except Exception as e:
+                if not self._warned:
+                    self._warned = True
+                    log.error("can't open the radio receiver on %s: %s", self.port, e)
                 time.sleep(1.0)
                 continue
+            self._warned = False
             try:
-                self._read(fd, path)
-            except OSError:
-                pass                      # device went away; look for it again
+                self._read(ser)
+            except Exception as e:
+                log.error("radio receiver link lost (%s)", e)
             finally:
                 self._open = False
-                os.close(fd)
+                try:
+                    ser.close()
+                except Exception:
+                    pass
                 self._disconnected()
+            time.sleep(1.0)
 
-    def _read(self, fd, path):
-        try:
-            buf = bytearray(64)
-            buf[0] = 0x02
-            fcntl.ioctl(fd, HIDIOCGFEATURE(len(buf)), buf)
-        except OSError as e:
-            log.warning("controller: couldn't ask for full reports (%s); over Bluetooth it will "
-                        "keep reading as 'signal lost' whenever nothing on it is moving", e)
-        self._prev, self._down = None, set()
-        self._last = time.monotonic()
+    def _read(self, ser):
+        ser.reset_input_buffer()
+        buf = bytearray()
+        self._linked, self._last = True, 0.0        # nothing heard yet
         self._open = True
-        connected = False
+        self.inputs.update(lambda s: setattr(s, "connected", True))
+        hearing = False
         while True:
-            readable, _, _ = select.select([fd], [], [], 1.0)
-            if not readable:
-                continue
-            report = os.read(fd, 4096)
-            if not report:
-                return
-            c = pad_controls(report)
-            if c is None:
-                continue
-            self._last = time.monotonic()
-            if not connected:
-                connected = True
-                log.info("controller connected (%s)", path)
-            self._apply(c)
+            buf += ser.read(ser.in_waiting or 1)
+            for kind, payload in parse_crsf(buf):
+                if kind == CRSF_LINK_STATS and len(payload) >= 3:
+                    self.link = {"lq": payload[2], "rssi": -payload[0]}
+                    self._linked = payload[2] > 0
+                elif kind == CRSF_RC_CHANNELS and len(payload) == 22 and self._linked:
+                    self._last = time.monotonic()
+                    self._apply(crsf_channels(payload))
+            if hearing != (not self.stale()):
+                hearing = not hearing
+                log.info("radio: %s", "hearing the transmitter" if hearing else "transmitter not heard")
 
-    def _apply(self, c):
-        ly, pad_face, shoulder = c[1], c[4], c[5] & 0x07
-        key = (ly, pad_face, shoulder)
-        if key == self._prev:
-            return                        # nothing we use changed (the usual case)
-        self._prev = key
+    def _apply(self, ch):
+        def axis(n):
+            return -ch[n - 1] if n in RC_INVERT else ch[n - 1]
 
-        down = {name for name, bit in FACE_BITS.items() if pad_face & bit}
-        if shoulder & 0x01: down.add("L1")
-        if shoulder & 0x02: down.add("R1")
-        if shoulder & 0x04: down.add("L2")
-        pressed, self._down = down - self._down, down
-
-        hat = pad_face & 0x0F             # 0 = up, clockwise to 7 = up-left, 8 = released
-        vertical = (hat in HAT_UP) - (hat in HAT_DOWN)
-        horizontal = (hat in HAT_RIGHT) - (hat in HAT_LEFT)
-        # Stick byte: 0 = fully up, 255 = fully down.
-        stick = apply_deadzone((ly - 128) / 127.0)
+        self.channels = ch
+        safety = axis(RC_CH_ARM) > 0
+        stick = apply_deadzone(axis(RC_CH_DRIVE))
+        self._steer = three_way(axis(RC_CH_STEER), self._steer)
+        self._jack = three_way(axis(RC_CH_JACK), self._jack)
+        cruise = axis(RC_CH_CRUISE) > RC_ON_AT
+        lever = (axis(RC_CH_SPEED) + 1) / 2
+        top = SPEED_MIN_ERPM + lever * (SPEED_MAX_ERPM - SPEED_MIN_ERPM)
+        step = round(lever * 10)
+        if step != self._top:
+            self._top = step
+            log.info("top speed %.0f ERPM (about %.1f mph)", top, top * MPH_PER_ERPM)
+        steer, jack = self._steer, self._jack
 
         def fn(s):
             s.connected = True
-            s.safety = "R1" in down
-            for name in FACE_BITS:
-                if name in pressed or (name not in down and name in s.held):
-                    if name in s.held:
-                        s.held.remove(name)
-                    if name in pressed:
-                        s.held.append(name)       # most recent last
-            s.stick = -stick if STICK_INVERT else stick
-            s.vertical, s.horizontal = vertical, horizontal
-            if "L1" in pressed:
-                change_speed(s, +1)
-            if "L2" in pressed:
-                change_speed(s, -1)
+            s.safety, s.stick, s.horizontal, s.vertical, s.cruise = safety, stick, steer, jack, cruise
+            s.speed = top / DRIVE_ERPM
         self.inputs.update(fn)
 
     def _disconnected(self):
         def reset(s):
             if s.connected:
-                log.warning("controller disconnected")
-            s.connected = s.safety = False
-            s.held.clear()
+                log.warning("radio receiver disconnected")
+            s.connected = s.safety = s.cruise = False
             s.stick, s.vertical, s.horizontal = 0.0, 0, 0
         self.inputs.update(reset)
+
+
+def radio_monitor(radio):
+    """--radio-monitor: print what the receiver is sending until Ctrl-C."""
+    names = {RC_CH_STEER: "steer", RC_CH_DRIVE: "drive", RC_CH_SPEED: "speed", RC_CH_JACK: "jack", RC_CH_ARM: "arm",
+             RC_CH_CRUISE: "cruise"}
+    log.info("channels 1-8 as -100..100 (%s). Ctrl-C to stop.",
+             ", ".join(f"ch{n} = {name}" for n, name in sorted(names.items())))
+    while True:
+        time.sleep(0.25)
+        s = radio.inputs.snapshot()
+        if radio.channels is None or radio.stale():
+            print("  no channels from the receiver (transmitter off, not bound, or the wiring)", flush=True)
+            continue
+        link = radio.link or {}
+        print("  " + " ".join(f"{round(c * 100):+4d}" for c in radio.channels[:8])
+              + f"   arm={int(s.safety)} cruise={int(s.cruise)} drive={s.stick:+.2f} steer={s.horizontal:+d} jack={s.vertical:+d}"
+              + f" top={s.speed * DRIVE_ERPM:.0f}   LQ {link.get('lq', '?')}% RSSI {link.get('rssi', '?')} dBm", flush=True)
 
 # =============================================================================
 # Main
@@ -1226,7 +1218,7 @@ class Pad(threading.Thread):
 
 
 def main():
-    global MAX_ERPM
+    global SPEED_MAX_ERPM
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--vesc-port", help="force the VESC serial port (default: autodetect)")
     ap.add_argument("--usb-motor", choices=MOTORS, default=USB_MOTOR,
@@ -1235,8 +1227,10 @@ def main():
     ap.add_argument("--usb-only", action="store_true", help="run even if no CAN VESC is found")
     ap.add_argument("--teensy-port", help="force the Teensy serial port (default: autodetect)")
     ap.add_argument("--no-teensy", action="store_true", help="run without the Teensy")
-    ap.add_argument("--controller", metavar="HIDRAW",
-                    help="force the controller's raw HID device, e.g. /dev/hidraw0 (default: autodetect)")
+    ap.add_argument("--radio-port",
+                    help="force the radio receiver's serial port, e.g. /dev/ttyUSB0 or /dev/ttyTHS1 (default: autodetect)")
+    ap.add_argument("--radio-monitor", action="store_true",
+                    help="print the channels the receiver is sending, and what they would do, until Ctrl-C. Moves nothing")
     ap.add_argument("--detect", action="store_true", help="print what autodetection finds and exit")
     ap.add_argument("--dry-run", action="store_true", help="no hardware; log commands with -v")
     ap.add_argument("--no-checks", action="store_true",
@@ -1244,15 +1238,37 @@ def main():
                          "(the controller and VESC-link checks always apply)")
     ap.add_argument("--telemetry", action="store_true", help="print VESC status once a second")
     ap.add_argument("--with-ramp", action="store_true",
-                    help=f"a skate ramp is mounted on top: start at {WITH_RAMP_SPEED_START:.0%}% speed instead of "
-                         f"{SPEED_START:.0%}%, go no faster than {WITH_RAMP_MAX_ERPM} ERPM, and tell camera.py not to record the rear camera (the ramp covers it)")
+                    help=f"a skate ramp is mounted on top: go no faster than {WITH_RAMP_MAX_ERPM} ERPM instead of "
+                         f"{SPEED_MAX_ERPM}, and tell camera.py not to record the rear camera (the ramp covers it)")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
 
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
 
+    if args.with_ramp:
+        SPEED_MAX_ERPM = min(SPEED_MAX_ERPM, WITH_RAMP_MAX_ERPM)
+        log.info("with ramp: nothing faster than %d ERPM (about %.1f mph), rear camera not recorded",
+                 SPEED_MAX_ERPM, SPEED_MAX_ERPM * MPH_PER_ERPM)
+
     # ---- find hardware ----
+    inputs = SharedInputs()
+    ports = serial_ports()
+    log.info("serial ports: %s", ", ".join(describe(p) for p in ports) or "none")
+    rport = find_radio(ports, args.radio_port)
+    if not rport:
+        raise SystemExit("No radio receiver found (looked for one USB serial adapter that is not a VESC "
+                         "or a Teensy). Pass --radio-port.")
+    log.info("radio receiver: %s", describe(rport))
+    ports = [p for p in ports if p.device != rport.device]      # nothing else gets probed on the receiver's port
+    radio = Radio(inputs, rport.device, usb_serial=rport.serial_number)
+    radio.start()
+    if args.radio_monitor:
+        try:
+            radio_monitor(radio)
+        except KeyboardInterrupt:
+            return
+
     usb_motor = args.usb_motor
     can_motor = next(m for m in MOTORS if m != usb_motor)
 
@@ -1260,9 +1276,6 @@ def main():
         vesc, teensy = FakeVesc(), NullTeensy()
         can_ids = {usb_motor: None, can_motor: args.can_id if args.can_id is not None else 1}
     else:
-        ports = serial_ports()
-        log.info("serial ports: %s", ", ".join(describe(p) for p in ports) or "none")
-
         vesc, fw, vport = find_vesc(ports, args.vesc_port)
         if not vesc:
             raise SystemExit("No VESC found on USB. Plugged in and powered? Try --vesc-port.")
@@ -1286,9 +1299,11 @@ def main():
             raise SystemExit("No Teensy found. Pass --teensy-port, or --no-teensy to run without it.")
         log.info("teensy: %s", teensy_port or "disabled")
 
-        log.info("controller: %s", find_pad(args.controller) or "not found (yet)")
-
         if args.detect:
+            time.sleep(1.0)
+            log.info("radio: %s", "no channels from the receiver (transmitter off, not bound, or the wiring)"
+                     if radio.channels is None or radio.stale() else
+                     "hearing the transmitter, link quality %s%%" % (radio.link or {}).get("lq", "?"))
             vesc.close()
             return
         teensy = NullTeensy() if args.no_teensy else Teensy(teensy_port)
@@ -1302,18 +1317,7 @@ def main():
                 log.info("teensy: firmware v%d, watchdog OK", TEENSY_FW_VERSION)
 
     # ---- run ----
-    inputs = SharedInputs()
-    if args.with_ramp:
-        inputs.update(lambda s: setattr(s, "speed", WITH_RAMP_SPEED_START))
-        MAX_ERPM = min(MAX_ERPM, WITH_RAMP_MAX_ERPM)
-        for b in FAST_BUTTONS:       # the fast button is not held down by MAX_ERPM, so hold it down here
-            BUTTON_ACTIONS[b] = {m: max(-MAX_ERPM, min(MAX_ERPM, v)) for m, v in BUTTON_ACTIONS[b].items()}
-        log.info("with ramp: starting at %d%% speed (X = %.0f ERPM), nothing faster than %d ERPM "
-                 "(the fast button included), rear camera not recorded",
-                 round(WITH_RAMP_SPEED_START * 100), min(MAX_ERPM, FRONT_DRIVE_RPM * WITH_RAMP_SPEED_START), MAX_ERPM)
-    pad = Pad(inputs, args.controller)
-    pad.start()
-    loop = ControlLoop(inputs, vesc, teensy, can_ids, pad=pad,
+    loop = ControlLoop(inputs, vesc, teensy, can_ids, radio=radio,
                        checks=not args.no_checks, telemetry=args.telemetry, with_ramp=args.with_ramp)
     loop.start()
 

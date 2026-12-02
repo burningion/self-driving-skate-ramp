@@ -6,7 +6,7 @@ GPU, through TensorRT) -> the sidewalk's edges -> where the ramp is on it
 camera.py runs one Autosteer and feeds it pictures, the gyro and the control loop's
 state. In "shadow" mode it only watches: what it would do is shown on the web page
 and written into the recording, and nothing is sent to the actuator. In "on" mode
-its taps are sent to control_steering.py, which decides whether to use them (R1 held,
+its taps are sent to control_steering.py, which decides whether to use them (arm switch held,
 driving, the driver not steering: see the top of control_steering.py).
 
 It needs a folder (camera.py: AUTOSTEER_DIR) holding
@@ -301,7 +301,7 @@ class Autosteer(threading.Thread):
                 lines.append(f"estimate: {side(v['offset'] * 100, 'cm', 0)} of centre, pointing {side(v['heading'] / DEG, 'deg', 1)},"
                              f" steering {side(v['steer'] / DEG, 'deg', 1)}")
             if mode == "on" and time.monotonic() - v.get("at", -1e9) <= 1.0:
-                lines.append("STEERING" if v["steering"] else "not steering now: hold R1 and drive, hands off the D-pad")
+                lines.append("STEERING" if v["steering"] else "not steering now: hold the arm switch and drive, without steering")
             elif time.monotonic() - v.get("at", -1e9) <= 1.0:
                 lines.append("would tap: " + {-1: "◀ left", 0: "nothing", 1: "right ▶"}[v["want"]]
                              if abs(v["speed"]) >= self._p.min_speed else "would tap: nothing (not moving)")

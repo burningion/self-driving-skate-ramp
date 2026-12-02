@@ -908,7 +908,7 @@ const ab=document.getElementById('auto'); let autoAt=0;
 function showAuto(a){ for(const b of ab.children){ b.className=a.available&&b.dataset.m===a.mode?'on':''; b.disabled=!a.available; } }
 ab.onclick=async e=>{
   const m=e.target.dataset.m; if(!m||e.target.disabled) return;
-  if(m==='on' && !confirm('Autosteer ON: it will tap the steering whenever R1 is held and the ramp is driving. The D-pad overrides it; releasing R1 stops everything.')) return;
+  if(m==='on' && !confirm('Autosteer ON: it will tap the steering whenever the arm switch is held and the ramp is driving. Steering with the stick overrides it; releasing the arm switch stops everything.')) return;
   showAuto({available:true,mode:m}); autoAt=Date.now();
   try{ await fetch('/autosteer?mode='+m,{method:'POST'}); }catch(err){}
 };
@@ -924,7 +924,7 @@ async function pollState(){
   const lines=[...(d.faults||[])];
   if(d.recording) lines.unshift(d.recording);
   else if(d.last_recording) lines.push('saved '+d.last_recording);
-  if(d.state==='REARM') lines.push('release R1');
+  if(d.state==='REARM') lines.push('release the arm switch');
   for(const [m,v] of Object.entries(d.vesc||{})) if(v) lines.push(`${m} ${v.erpm} erpm  ${v.v_in.toFixed(1)} V  ${v.current_in.toFixed(1)} A`);
   if(d.autosteer && d.autosteer.text && d.autosteer.mode!=='off') lines.push('', ...d.autosteer.text.split('\\n'));
   if(lines.length){ const s=document.createElement('small'); s.textContent='\\n'+lines.join('\\n'); st.append(s); }
