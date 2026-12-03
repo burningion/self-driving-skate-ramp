@@ -98,6 +98,7 @@ import socket
 import struct
 import threading
 import time
+import dataclasses
 from dataclasses import dataclass
 
 log = logging.getLogger("ramp")
@@ -723,6 +724,7 @@ class Inputs:
     stick: float = 0.0                         # -1..1 after deadzone, + = forward
     vertical: int = 0                          # jack: +1 up, -1 down
     horizontal: int = 0                        # steering: +1 right, -1 left
+    steer_raw: float = 0.0                     # the steer channel itself, -1..1, + = right (horizontal is this past RC_ON_AT)
     cruise: bool = False                       # cruise switch on
     speed: float = SPEED_MIN_ERPM / DRIVE_ERPM # top speed (speed lever), as a multiple of DRIVE_ERPM
 
@@ -739,7 +741,7 @@ class SharedInputs:
     def snapshot(self):
         with self._lock:
             s = self._s
-            return Inputs(s.connected, s.safety, s.stick, s.vertical, s.horizontal, s.cruise, s.speed)
+            return dataclasses.replace(s)
 
 
 def apply_deadzone(x):
@@ -971,7 +973,7 @@ class ControlLoop(threading.Thread):
     def _publish(self, state, faults, s, steer, jack, auto):
         self._seq += 1
         msg = {"t": time.time(), "seq": self._seq, "state": state, "faults": faults,
-               "r1": s.safety, "stick": s.stick, "cruise": s.cruise, "speed": s.speed,       # r1: the arm switch (the name the recordings use)
+               "r1": s.safety, "stick": s.stick, "steer_raw": s.steer_raw, "cruise": s.cruise, "speed": s.speed,       # r1: the arm switch (the name the recordings use)
                "radio": self.radio.link if self.radio else None,
                "steer": steer, "jack": jack, "auto": auto,     # auto: this tick's steer is the self-steering's
                "erpm_cmd": {m: self.commanded[m] for m in self.can_ids},
@@ -1169,7 +1171,8 @@ class Radio(threading.Thread):
         self.channels = ch
         safety = axis(RC_CH_ARM) > 0
         stick = apply_deadzone(axis(RC_CH_DRIVE))
-        self._steer = three_way(axis(RC_CH_STEER), self._steer)
+        steer_raw = axis(RC_CH_STEER)
+        self._steer = three_way(steer_raw, self._steer)
         self._jack = three_way(axis(RC_CH_JACK), self._jack)
         cruise = axis(RC_CH_CRUISE) > RC_ON_AT
         lever = (axis(RC_CH_SPEED) + 1) / 2
@@ -1183,6 +1186,7 @@ class Radio(threading.Thread):
         def fn(s):
             s.connected = True
             s.safety, s.stick, s.horizontal, s.vertical, s.cruise = safety, stick, steer, jack, cruise
+            s.steer_raw = steer_raw
             s.speed = top / DRIVE_ERPM
         self.inputs.update(fn)
 
@@ -1191,7 +1195,7 @@ class Radio(threading.Thread):
             if s.connected:
                 log.warning("radio receiver disconnected")
             s.connected = s.safety = s.cruise = False
-            s.stick, s.vertical, s.horizontal = 0.0, 0, 0
+            s.stick, s.vertical, s.horizontal, s.steer_raw = 0.0, 0, 0, 0.0
         self.inputs.update(reset)
 
 

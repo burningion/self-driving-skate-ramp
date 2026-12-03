@@ -331,6 +331,8 @@ nanoseconds, exact), on one clock across all of them.
 | `state` | `READY`, `ARMED`, `REARM` or `FAULT`. Only `ARMED` rows can move the ramp |
 | `r1`, `stick`, `speed` | Deadman held (0/1), stick position (-1..1), speed scale |
 | `steer` | Steering command: -1 left, 0 none, +1 right |
+| `steer_raw` | The radio's steer channel itself, -1..1, + = right. `steer` switches on when it passes 0.5, whoever is steering |
+| `radio_lq`, `radio_rssi` | Radio link quality (%) and signal strength (dBm), as the receiver reports them |
 | `jack` | Jack command: -1 down, 0 none, +1 up |
 | `erpm_cmd_back`, `erpm_cmd_front` | Speed sent to each VESC (positive = forwards) |
 | `vesc_<field>_<motor>` | VESC replies: `erpm`, `current_motor`, `current_in`, `v_in`, `duty`, `tach`, `temp_fet` |

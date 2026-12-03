@@ -290,7 +290,7 @@ class Recorder(threading.Thread):
                     rrb.TextLogView(name="state", contents=["control/state", "camera/exposure"]),
                 ),
                 rrb.Vertical(
-                    rrb.TimeSeriesView(name="controller", contents=["control/r1", "control/stick", "control/steer", "control/jack"]),
+                    rrb.TimeSeriesView(name="controller", contents=["control/r1", "control/stick", "control/steer", "control/steer_raw", "control/jack"]),
                     rrb.TimeSeriesView(name="speed (ERPM)", contents=["control/erpm_cmd", "vesc/erpm"]),
                     rrb.TimeSeriesView(name="autosteer: offset (m, + right)", contents=["autosteer/offset", "autosteer/seen_offset"]),
                     rrb.TimeSeriesView(name="autosteer: taps it wants (+ right)", contents=["autosteer/want", "control/steer"]),
@@ -333,8 +333,12 @@ class Recorder(threading.Thread):
     def _log_control(self, m):
         log = self.rec.log
         log("control/r1", rr.Scalars(float(m.get("r1", False))))
-        for key in ("stick", "steer", "jack", "speed", "auto"):
+        for key in ("stick", "steer", "steer_raw", "jack", "speed", "auto"):
             log(f"control/{key}", rr.Scalars(float(m.get(key, 0))))
+        radio = m.get("radio")          # link quality (%) and signal (dBm), as the receiver reports them
+        if radio:
+            log("control/radio_lq", rr.Scalars(float(radio["lq"])))
+            log("control/radio_rssi", rr.Scalars(float(radio["rssi"])))
         cmd = m.get("erpm_cmd") or {}
         log("control/erpm_cmd", rr.Scalars([float(cmd.get(mo, 0)) for mo in self._motors]))
         vesc = m.get("vesc") or {}
