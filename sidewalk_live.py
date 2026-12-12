@@ -13,7 +13,8 @@ It needs a folder (camera.py: AUTOSTEER_DIR) holding
     sidewalk_net.onnx       from train_sidewalk.py
     camera_pose.json        from sidewalk_geometry.py (any recent run's)
     steering_model.json     from steering_replay.py
-and, when the ramp's own parts are in the front camera's view,
+and optionally, when driving with the skate ramp mounted (--with-ramp):
+    steering_model_ramp.json  from steering_replay.py --ramp (else ramp_params defaults)
     ramp_mask.json          {"width": 640, "height": 480, "polygons": [[[x, y], ...], ...]}
 the outlines of those parts in the picture. Nothing inside them is taken for sidewalk
 and they are never taken for a sidewalk's edge. They show in red on the live view;
@@ -41,7 +42,7 @@ from multiprocessing.connection import Connection
 import numpy as np
 import pandas as pd
 
-from autosteer import DEG, Controller, Estimator, Params
+from autosteer import DEG, Controller, Estimator, Params, RollTracker, ramp_params
 from sidewalk_geometry import Ground, find_edges, to_geometry
 
 TRTEXEC = "/usr/src/tensorrt/bin/trtexec"
@@ -52,6 +53,7 @@ CONTROL_GAP_S = 0.5         # the control loop silent for this long: start the e
 TAP_ADDR = ("127.0.0.1", 47801)     # control_steering.py listens here for the taps (its AUTOSTEER_ADDR)
 PICTURES_STALE_S = 0.5      # no picture looked at for this long: send no taps (the driver steers)
 RAMP_MASK = "ramp_mask.json"
+RAMP_MODEL = "steering_model_ramp.json"
 RAMP_MARGIN_PX = 8          # the ramp's outlines are grown by this for the edge finding: the ramp shakes on the jack
 
 
@@ -126,11 +128,23 @@ class Geometry:
     """A sidewalk mask -> offset from the centre line and heading, for the front camera."""
 
     def __init__(self, pose, folder=None):
+        self.pose = dict(pose)
+        self._down0 = np.asarray(pose["down"], float)
         self.ground = Ground(**pose)
         self.top = self.ground.top_row()
         self.widths = deque(maxlen=WIDTHS_KEPT)
         self.folder = folder                # where ramp_mask.json is, if anywhere
         self._hidden = (None, None)         # (picture size, where the ramp is in a picture that size)
+
+    def _ground_for_roll(self, roll_rad=0.0):
+        """Rotate the baseline 'down' vector by dynamic roll (+ = rolled left)."""
+        if abs(roll_rad) <= 1e-4:
+            return self.ground, self.top
+        c, s = float(np.cos(roll_rad)), float(np.sin(roll_rad))
+        d0 = self._down0
+        down = [c * d0[0] - s * d0[1], s * d0[0] + c * d0[1], float(d0[2])]
+        g = Ground(**{**self.pose, "down": down})
+        return g, g.top_row()
 
     def hidden(self, shape):
         if self._hidden[0] != shape:
@@ -142,13 +156,14 @@ class Geometry:
         hidden = self.hidden(mask.shape)
         return mask if hidden is None else mask & ~hidden
 
-    def measure(self, mask):
+    def measure(self, mask, roll_rad=0.0):
         """{"edges": 0, 1 or 2, "offset": m, "heading": rad, "width": m or None, "why": why not, if edges is 0}"""
+        ground, top = self._ground_for_roll(roll_rad)
         usual = float(np.median(self.widths)) if len(self.widths) >= WIDTHS_NEEDED else None
         lines = pd.DataFrame([{"frame": 0, "paved_frac": float(mask.mean()),
-                               **find_edges(mask, self.top, self.hidden(mask.shape))}])
+                               **find_edges(mask, top, self.hidden(mask.shape))}])
         with np.errstate(invalid="ignore"):
-            g = to_geometry(lines, self.ground, False, usual)[0].iloc[0]
+            g = to_geometry(lines, ground, False, usual)[0].iloc[0]
         edges, why = int(g.edges), str(g.why)
         if edges == 2 and not MIN_WIDTH_M < g.width_m < MAX_WIDTH_M:
             edges, why = 0, "edges not a sidewalk's width apart"
@@ -179,6 +194,19 @@ def load(folder):
     return paths[0], pose, params
 
 
+def load_ramp_params(folder, base):
+    """Load steering_model_ramp.json if present in folder; else derive top-heavy defaults from base."""
+    params = ramp_params(base)
+    path = os.path.join(os.path.expanduser(folder), RAMP_MODEL)
+    if os.path.isfile(path):
+        with open(path) as f:
+            for k, v in json.load(f).items():
+                if hasattr(params, k):
+                    setattr(params, k, v)
+        return params, path
+    return params, None
+
+
 class Autosteer(threading.Thread):
     """
     picture(), gyro() and control() are called from camera.py's threads as things arrive;
@@ -200,12 +228,16 @@ class Autosteer(threading.Thread):
         self.hidden = None                  # where the ramp is in the picture (ramp_mask.json), for the live view
         self._lock = threading.Lock()
         self._new = threading.Condition(self._lock)
-        self._picture = None                # (time, bgr) waiting to be looked at
+        self._picture = None                # (time, roll_rad, bgr) waiting to be looked at
         self._last_picture = 0.0
         self._seen = []                     # measurements waiting for control() to use them
-        self._gyro = [0.0, 0]               # sum and count since the last control message
-        self._p = None
+        self._gyro = [0.0, 0.0, 0]          # yaw_sum, roll_sum, count since the last control message
+        self._accel = [0.0, 0.0, 0]         # ax_sum, ay_sum, count since the last control message
+        self._p = self._p_ramp = None
+        self._with_ramp = False
         self._est = self._ctl = None
+        self._roll = RollTracker()
+        self._roll_dyn = 0.0                # latest dynamic roll (+ = rolled left), snapshotted per picture
         self._last = {"t": 0.0, "steer": 0}
         self._view = {}                     # for the web page
         self._rate = 0.0
@@ -226,36 +258,57 @@ class Autosteer(threading.Thread):
             return
         self._last_picture = t
         with self._new:
-            self._picture = (t, bgr.copy())
+            self._picture = (t, self._roll_dyn, bgr.copy())
             self._new.notify()
 
-    def gyro(self, yaw_rate):
-        """rad/s about the camera's y axis (+ = turning right)."""
+    def gyro(self, yaw_rate, roll_rate=0.0):
+        """rad/s about the camera's y axis (+ = turning right) and z axis (+ = rolling right)."""
         g = self._gyro
         g[0] += yaw_rate
-        g[1] += 1
+        g[1] += roll_rate
+        g[2] += 1
+
+    def accel(self, ax, ay):
+        """m/s2 along the camera's x (right) and y (down) axes, for dynamic roll compensation."""
+        a = self._accel
+        a[0] += ax
+        a[1] += ay
+        a[2] += 1
 
     def control(self, msg):
         """One state message from control_steering.py."""
-        p = self._p
-        if p is None or self.mode == "off":
+        if self._p is None or self.mode == "off":
             return
         t = msg.get("t", time.time())
+        with_ramp = bool(msg.get("with_ramp"))
         vesc = [v["erpm"] for v in (msg.get("vesc") or {}).values() if v]
         erpm = float(np.mean(vesc)) if vesc else 0.0
         with self._lock:
             seen, self._seen = self._seen, []
-            (total, n), self._gyro = self._gyro, [0.0, 0]
+            (yaw_tot, roll_tot, ng), self._gyro = self._gyro, [0.0, 0.0, 0]
+            (ax_tot, ay_tot, na), self._accel = self._accel, [0.0, 0.0, 0]
             dt = t - self._last["t"]
             if self.mode == "on" and self._last["t"] and dt > 5.0:
                 self.mode = "shadow"        # control_steering.py was restarted: ON has to be asked for again
                 self.say("autosteer -> shadow (control_steering.py had stopped)")
+            if with_ramp != self._with_ramp:
+                self._with_ramp = with_ramp
+                self._est = None
+                self.say(f"autosteer -> {'ramp' if with_ramp else 'no-ramp'} steering profile")
+            p = self._p_ramp if with_ramp else self._p
             if self._est is None or not 0 < dt < CONTROL_GAP_S:
-                self._est, self._ctl, dt = Estimator(p), Controller(p), 0.02
+                self._est, self._ctl, self._roll, dt = Estimator(p), Controller(p), RollTracker(), 0.02
             est, ctl = self._est, self._ctl
             est.predict(dt, erpm, self._last["steer"])
-            if n:
-                est.gyro(total / n)
+            yaw_rate = yaw_tot / ng if ng else 0.0
+            roll_rate = roll_tot / ng if ng else 0.0
+            ax = ax_tot / na if na else None
+            ay = ay_tot / na if na else None
+            if ng or na:
+                self._roll_dyn = self._roll.update(dt, est.v, yaw_rate - est.gyro_bias if ng else 0.0, roll_rate, ax, ay)
+                est.roll(self._roll.roll_rate)
+            if ng:
+                est.gyro(yaw_rate)
             for z in seen:
                 z["used"] = est.vision(z["offset"], z["heading"], z["edges"])
             tap = ctl.step(est, dt)
@@ -269,7 +322,8 @@ class Autosteer(threading.Thread):
             now = {"offset": float(est.x[0]), "heading": float(est.x[1]), "steer": float(est.x[2]),
                    "sure": bool(est.sure), "want": int(ctl.want(est)), "target": float(ctl.aim(est)),
                    "speed": float(est.v), "blind_s": float(est.blind_s),
-                   "tap": int(tap), "steering": bool(msg.get("auto"))}
+                   "tap": int(tap), "steering": bool(msg.get("auto")),
+                   "roll_dyn": float(self._roll_dyn), "with_ramp": bool(with_ramp)}
             self._view.update(now, at=time.monotonic())
         for z in seen:                      # into the recording, at the picture's own time
             self.log(z["t"], {"seen_edges": z["edges"], "seen_offset": z["offset"], "seen_heading": z["heading"],
@@ -281,7 +335,8 @@ class Autosteer(threading.Thread):
             if self.mode == "on" and time.monotonic() - self._view.get("at", time.monotonic()) > 5.0:
                 self.mode = "shadow"        # control_steering.py has stopped: ON has to be asked for again
                 self.say("autosteer -> shadow (control_steering.py has stopped)")
-            v, mode, problem = dict(self._view), self.mode, self.problem
+            v, mode, problem, with_ramp = dict(self._view), self.mode, self.problem, self._with_ramp
+            p = (self._p_ramp if with_ramp else self._p) if self._p else None
         out = {"mode": mode, "available": problem is None}
         if problem:
             out["text"] = f"autosteer: {problem}"
@@ -292,19 +347,21 @@ class Autosteer(threading.Thread):
             seen = (f"camera: {side(v['seen_offset'] * 100, 'cm', 0)}, {side(v['seen_heading'] / DEG, 'deg', 1)}"
                     f" ({v['seen_edges']} edge{'s' * (v['seen_edges'] != 1)})" if v.get("seen_edges")
                     else f"camera: no result ({v.get('seen_why') or 'no pictures yet'})")
-            lines = [f"autosteer ({mode}, {self._rate:.0f} pictures/s)", seen]
+            tag = f"{mode}, ramp" if with_ramp else mode
+            lines = [f"autosteer ({tag}, {self._rate:.0f} pictures/s)", seen]
             if time.monotonic() - v.get("at", -1e9) > 1.0:
                 lines.append("estimate: waiting for control_steering.py")
             elif not v["sure"]:
                 lines.append("estimate: not sure where the sidewalk is; steers straight")
             else:
+                roll_txt = f", roll comp {v.get('roll_dyn', 0.0) / DEG:+.1f} deg" if abs(v.get("roll_dyn", 0.0)) >= 0.5 * DEG else ""
                 lines.append(f"estimate: {side(v['offset'] * 100, 'cm', 0)} of centre, pointing {side(v['heading'] / DEG, 'deg', 1)},"
-                             f" steering {side(v['steer'] / DEG, 'deg', 1)}")
+                             f" steering {side(v['steer'] / DEG, 'deg', 1)}{roll_txt}")
             if mode == "on" and time.monotonic() - v.get("at", -1e9) <= 1.0:
                 lines.append("STEERING" if v["steering"] else "not steering now: hold the arm switch and drive, without steering")
             elif time.monotonic() - v.get("at", -1e9) <= 1.0:
                 lines.append("would tap: " + {-1: "◀ left", 0: "nothing", 1: "right ▶"}[v["want"]]
-                             if abs(v["speed"]) >= self._p.min_speed else "would tap: nothing (not moving)")
+                             if p and abs(v["speed"]) >= p.min_speed else "would tap: nothing (not moving)")
             out["text"] = "\n".join(lines)
             out.update({k: v[k] for k in ("offset", "heading", "steer", "sure", "want", "steering") if k in v})
         return out
@@ -326,6 +383,9 @@ class Autosteer(threading.Thread):
             if kind != "ready":
                 raise RuntimeError(text)
             _, _, self._p = load(self.folder)
+            self._p_ramp, ramp_path = load_ramp_params(self.folder, self._p)
+            if ramp_path:
+                text += f", ramp model ({RAMP_MODEL})"
         except Exception as e:
             self.problem = str(e)
             self.say(f"autosteer not available: {e}")
@@ -341,10 +401,10 @@ class Autosteer(threading.Thread):
                     pic, self._picture = self._picture, None
                 if pic is None or self.mode == "off":
                     continue
-                t, bgr = pic
+                t, roll_rad, bgr = pic
                 if not times:
                     self.hidden = ramp_hidden(self.folder, *bgr.shape[:2])
-                conn.send_bytes(struct.pack("<dHH", t, *bgr.shape[:2]) + bgr.tobytes())
+                conn.send_bytes(struct.pack("<dfHH", t, roll_rad, *bgr.shape[:2]) + bgr.tobytes())
                 if not conn.poll(3.0):
                     raise RuntimeError("the sidewalk network stopped answering")
                 z, bits = conn.recv()
@@ -388,9 +448,9 @@ def serve(folder, fd):
             data = conn.recv_bytes()
         except EOFError:
             return
-        t, h, w = struct.unpack_from("<dHH", data)
-        mask = geometry.visible(net.mask(np.frombuffer(data, np.uint8, offset=12).reshape(h, w, 3)))
-        conn.send((geometry.measure(mask), np.packbits(mask).tobytes()))
+        t, roll_rad, h, w = struct.unpack_from("<dfHH", data)
+        mask = geometry.visible(net.mask(np.frombuffer(data, np.uint8, offset=16).reshape(h, w, 3)))
+        conn.send((geometry.measure(mask, roll_rad), np.packbits(mask).tobytes()))
 
 
 def main():

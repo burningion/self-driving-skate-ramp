@@ -40,7 +40,7 @@ import pandas as pd
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from autosteer import DEG, Controller, Estimator, Params
+from autosteer import DEG, Controller, Estimator, Params, ramp_params
 
 MOVING_ERPM = 1500          # faster than this counts as driving
 AHEAD_S = 2.0               # how far ahead the model check predicts
@@ -355,8 +355,10 @@ def simulate(p, bank, rng, offset0, heading0, direction, seconds=18.0, dt=0.02, 
     truth = truth or {}
     rate = p.steer_rate * truth.get("rate", rng.uniform(0.6, 1.4))
     dead = truth.get("dead", rng.uniform(0.0, 0.08))
+    lag = truth.get("lag", rng.uniform(0.5, 1.5) * p.steer_lag_s if p.steer_lag_s > 0 else 0.0)
     L = p.wheelbase_m
     y, th, d = offset0, heading0, truth.get("steer0", rng.uniform(-4, 4) * DEG)
+    d_eq = d
     bias = rng.normal(0, 0.01)
     vseq = vis[rng.integers(len(vis))] if vis else np.zeros((1, 3))
     gseq = gyro[rng.integers(len(gyro))] if gyro else np.zeros(1)
@@ -377,7 +379,11 @@ def simulate(p, bank, rng, offset0, heading0, direction, seconds=18.0, dt=0.02, 
         applied = sent[0]
         tap_age = tap_age + dt if applied else 0.0
         if applied and tap_age > dead:
-            d = float(np.clip(d + rate * applied * dt, -15 * DEG, 15 * DEG))
+            d_eq = float(np.clip(d_eq + rate * applied * dt, -15 * DEG, 15 * DEG))
+        if lag > 0:
+            d += (d_eq - d) * min(1.0, dt / lag)
+        else:
+            d = d_eq
         w = v * np.tan(d) / L
         y += (v * np.sin(th) + L * np.cos(th) * w) * dt
         th += w * dt
@@ -456,6 +462,7 @@ def main():
     ap.add_argument("runs", nargs="+", help="exported run folders")
     ap.add_argument("--model")
     ap.add_argument("--save")
+    ap.add_argument("--ramp", action="store_true", help="start from ramp-mode defaults and save steering_model_ramp.json")
     ap.add_argument("--sims", type=int, default=4)
     ap.add_argument("--set", nargs="+", default=[], metavar="NAME=VALUE")
     ap.add_argument("--skip", nargs="+", default=[], metavar="RUN:FROM-TO")
@@ -469,11 +476,14 @@ def main():
     runs = [Run(d, skip.pop(os.path.basename(d.rstrip("/")), ())) for d in args.runs]
     if skip:
         sys.exit(f"--skip names a run that isn't here: {', '.join(skip)}")
-    p = Params()
+    p = ramp_params(Params()) if args.ramp else Params()
     if args.model:
         with open(args.model) as f:
             for k, v in json.load(f).items():
-                setattr(p, k, v)
+                if hasattr(p, k):
+                    setattr(p, k, v)
+        if args.ramp:
+            p = ramp_params(p)
         print(f"1. fit: skipped, using {args.model}")
     else:
         p = fit(runs, p)
@@ -483,7 +493,8 @@ def main():
             sys.exit(f"no such setting: {k}")
         setattr(p, k, float(v))
     if not args.model:
-        save = args.save or os.path.join(os.path.dirname(runs[0].dir), "steering_model.json")
+        default_name = "steering_model_ramp.json" if args.ramp else "steering_model.json"
+        save = args.save or os.path.join(os.path.dirname(runs[0].dir), default_name)
         with open(save, "w") as f:
             json.dump(p.to_json(), f, indent=1)
         print(f"   written to {save}")

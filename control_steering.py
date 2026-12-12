@@ -83,7 +83,8 @@ With a skate ramp on top
 ------------------------
 --with-ramp makes the top of the speed lever WITH_RAMP_MAX_ERPM instead of
 SPEED_MAX_ERPM, and says so in the state message, so camera.py leaves the rear
-camera (which the ramp covers) out of the recording.
+camera (which the ramp covers) out of the recording and switches autosteer to
+its top-heavy ramp steering profile (steering_model_ramp.json / ramp_params).
 
 Run:  uv run control_steering.py        (or ./control_steering.py after chmod +x)
 """
@@ -1243,7 +1244,7 @@ def main():
     ap.add_argument("--telemetry", action="store_true", help="print VESC status once a second")
     ap.add_argument("--with-ramp", action="store_true",
                     help=f"a skate ramp is mounted on top: go no faster than {WITH_RAMP_MAX_ERPM} ERPM instead of "
-                         f"{SPEED_MAX_ERPM}, and tell camera.py not to record the rear camera (the ramp covers it)")
+                         f"{SPEED_MAX_ERPM}, tell camera.py not to record the rear camera, and switch autosteer to ramp mode")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
 

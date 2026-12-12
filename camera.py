@@ -333,7 +333,7 @@ class Recorder(threading.Thread):
     def _log_control(self, m):
         log = self.rec.log
         log("control/r1", rr.Scalars(float(m.get("r1", False))))
-        for key in ("stick", "steer", "steer_raw", "jack", "speed", "auto"):
+        for key in ("stick", "steer", "steer_raw", "jack", "speed", "auto", "with_ramp"):
             log(f"control/{key}", rr.Scalars(float(m.get(key, 0))))
         radio = m.get("radio")          # link quality (%) and signal (dBm), as the receiver reports them
         if radio:
@@ -417,9 +417,10 @@ def on_motion(fr):
                 ax, ay, az = a  # RealSense frame: x right, y down, z forward
                 imu["roll"]  = math.degrees(math.atan2(-ax, -ay))
                 imu["pitch"] = math.degrees(math.atan2(az, math.hypot(ax, ay)))
+                autosteer.accel(d.x, d.y)
             else:
                 imu["gyro"] = [math.degrees(x) for x in v]
-                autosteer.gyro(d.y)
+                autosteer.gyro(d.y, d.z)
         bump("imu")
     except Exception as e:
         print("imu callback error:", e)
