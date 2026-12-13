@@ -28,6 +28,8 @@ The raising and lowering of the jack works in the same way as the linear actuato
 
 ## Communication and Control
 
+![Autosteer Diagram](./assets/autosteer_flow.png)
+
 To control the self driving skate ramp, I use a RadioMaster Pocket radio with an ExpressLRS receiver, wired to the Jetson through a USB serial adapter.
 
 I originally used a PlayStation 4 controller over Bluetooth. The radio has far more range, and the receiver's CRSF stream arrives continuously and carries the link quality, so it doubles as a heartbeat: I can tell when the transmitter has gone out of range.
@@ -46,9 +48,9 @@ Lives at [makeartwithpython.com](https://www.makeartwithpython.com/blog/building
 
 ## Adding Self-Driving Capabilities
 
-Right now I'm in the very first stages of building a platform that can navigate forwards and backwards on a sidewalk, autonomously adjusting left and right using the linear actuator and an IMU on the RealSense D455 I've got.
+Right now the platform can navigate forwards and backwards on a sidewalk, autonomously adjusting left and right using the linear actuator and an IMU on the RealSense D455 in autosteer mode.
 
-For this I've built a camera.py that records data into `.rrd` rerun files. I plan to run inference and test if we can't keep the ramp in place.
+To improve this I've built a camera.py that records data into `.rrd` rerun files. 
 
 To train from the recordings, `export_run.py` turns a run into a folder of pictures and tables, and `extract_telemetry.py` summarises what each run holds. Both are described in [`SETUP.md`](SETUP.md#10-exporting-runs-for-training).
 
