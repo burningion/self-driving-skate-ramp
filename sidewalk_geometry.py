@@ -233,9 +233,10 @@ def edge_lines(run_dir, cam, paved, top_row):
 
 # ---------- edges on the ground ----------
 
-def to_geometry(lines, ground, rear, known_width=None):
+def to_geometry(lines, ground, rear, known_width=None, right_edge_m=None):
     # returns (table, the width used, the width these pictures themselves show, how many pictures show both edges)
-    """Put each picture's edge lines on the ground and work out offset, heading and width."""
+    """Put each picture's edge lines on the ground and work out offset, heading and width.
+    If right_edge_m is given, ignore the left edge and track a line right_edge_m left of the ramp's right edge."""
     g = lines[["frame", "paved_frac"]].copy()
     side = {}
     for s in ("l", "r"):
@@ -249,8 +250,25 @@ def to_geometry(lines, ground, rear, known_width=None):
         side[s] = (X2 - slope * Z2, slope)
     (xl, sl), (xr, sr) = side["l"], side["r"]
     has_l, has_r = np.isfinite(xl), np.isfinite(xr)
-    both = has_l & has_r
     cos = lambda s: 1 / np.sqrt(1 + s ** 2)
+    lw, rw = lines.l_why.to_numpy(), lines.r_why.to_numpy()
+    if right_edge_m is not None:
+        x, s, has, why_edge = (xl, sl, has_l, lw) if rear else (xr, sr, has_r, rw)
+        shift = right_edge_m / cos(s)
+        centre = np.where(has, x + shift if rear else x - shift, np.nan)
+        edges = np.where(has, 1, 0)
+        offset, heading = -centre * cos(s), -np.arctan(s)
+        g["edges"] = edges
+        g["offset_m"] = -offset if rear else offset
+        g["heading_rad"] = heading
+        g["width_m"] = np.nan
+        g["left_edge_m"], g["right_edge_m"] = (-xr, -xl) if rear else (xl, xr)
+        g["edge_rms_px"] = lines.l_rms.to_numpy() if rear else lines.r_rms.to_numpy()
+        why_no = np.where(why_edge == "not straight", "right edge isn't straight",
+                          np.where(why_edge == "too short", "too little right edge in view", "no right edge in view"))
+        g["why"] = np.where(edges > 0, "", why_no)
+        return g, np.nan, np.nan, 0
+    both = has_l & has_r
     width = np.where(both, (xr - xl) * cos((sl + sr) / 2), np.nan)
     own, n_both = (float(np.nanmedian(width)) if both.any() else np.nan), int(both.sum())
     usual = known_width or own
@@ -266,7 +284,6 @@ def to_geometry(lines, ground, rear, known_width=None):
     g["width_m"] = np.where(both, width, np.nan)
     g["left_edge_m"], g["right_edge_m"] = (-xr, -xl) if rear else (xl, xr)
     g["edge_rms_px"] = np.fmax(lines.l_rms.to_numpy(), lines.r_rms.to_numpy())
-    lw, rw = lines.l_why.to_numpy(), lines.r_why.to_numpy()
     worst = np.where((lw == "not straight") | (rw == "not straight"), "an edge isn't straight",
                      np.where((lw == "too short") | (rw == "too short"), "too little edge in view", "no edge in view"))
     g["why"] = np.where(edges > 0, "", np.where(has_l | has_r, "edges not a sidewalk's width apart", worst))

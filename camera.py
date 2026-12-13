@@ -830,16 +830,18 @@ html,body{margin:0;height:100%;background:#111;color:#eee;font:14px ui-monospace
 #view button.on{background:#8cf;color:#111;font-weight:bold}
 #exp,#rec{position:fixed;top:78px;right:10px;z-index:2;font:inherit;padding:8px 14px;border:0;border-radius:8px;background:#8cf;color:#111;font-weight:bold;cursor:pointer}
 #rec{top:134px}
-#auto{position:fixed;top:190px;right:10px;z-index:2;display:flex;border-radius:8px;overflow:hidden}
-#auto button{font:inherit;padding:8px 14px;border:0;background:rgba(0,0,0,.6);color:#aaa;cursor:pointer}
-#auto button.on{background:#8cf;color:#111;font-weight:bold}
+#auto,#follow{position:fixed;top:190px;right:10px;z-index:2;display:flex;border-radius:8px;overflow:hidden}
+#follow{top:234px}
+#auto button,#follow button{font:inherit;padding:8px 14px;border:0;background:rgba(0,0,0,.6);color:#aaa;cursor:pointer}
+#auto button.on,#follow button.on{background:#8cf;color:#111;font-weight:bold}
 #auto button.on[data-m=on]{background:#f55;color:#fff}
-#auto button:disabled{cursor:default}
+#follow button.on[data-f=street]{background:#fc3;color:#111}
+#auto button:disabled,#follow button:disabled{cursor:default}
 #rec.stop{background:#f55}
 #exp:disabled,#rec:disabled{background:rgba(0,0,0,.6);color:#aaa;font-weight:normal;cursor:default}
 #exp small,#rec small{display:block;font-weight:normal;font-size:11px}
 </style></head><body>
-<div id="mode"></div><div id="view"><button data-v="ir">front IR</button><button data-v="color">front color</button></div><button id="exp" disabled>reset exposure<small></small></button><button id="rec" disabled>stop recording<small></small></button><div id="auto"><button data-m="off">autosteer off</button><button data-m="shadow">shadow</button><button data-m="on">ON</button></div><div id="hud">connecting...</div><div id="state"></div><canvas id="hz" width="140" height="140"></canvas>
+<div id="mode"></div><div id="view"><button data-v="ir">front IR</button><button data-v="color">front color</button></div><button id="exp" disabled>reset exposure<small></small></button><button id="rec" disabled>stop recording<small></small></button><div id="auto"><button data-m="off">autosteer off</button><button data-m="shadow">shadow</button><button data-m="on">ON</button></div><div id="follow"><button data-f="sidewalk">sidewalk</button><button data-f="street">street (right)</button></div><div id="hud">connecting...</div><div id="state"></div><canvas id="hz" width="140" height="140"></canvas>
 <script>
 const mjpeg = new URLSearchParams(location.search).has('mjpeg');
 let v;
@@ -909,13 +911,22 @@ rb.onclick=async()=>{
   rb.disabled=true; rb.lastChild.textContent=recOn?'stopping...':'starting...'; recAt=Date.now();
   try{ await fetch('/record?on='+(recOn?0:1),{method:'POST'}); }catch(err){}
 };
-const ab=document.getElementById('auto'); let autoAt=0;
-function showAuto(a){ for(const b of ab.children){ b.className=a.available&&b.dataset.m===a.mode?'on':''; b.disabled=!a.available; } }
+const ab=document.getElementById('auto'), fb=document.getElementById('follow'); let autoAt=0, autoState={available:false,mode:'off',follow:'sidewalk'};
+function showAuto(a){
+  autoState={...autoState,...a};
+  for(const b of ab.children){ b.className=autoState.available&&b.dataset.m===autoState.mode?'on':''; b.disabled=!autoState.available; }
+  for(const b of fb.children){ b.className=autoState.available&&b.dataset.f===autoState.follow?'on':''; b.disabled=!autoState.available; }
+}
 ab.onclick=async e=>{
   const m=e.target.dataset.m; if(!m||e.target.disabled) return;
   if(m==='on' && !confirm('Autosteer ON: it will tap the steering whenever the arm switch is held and the ramp is driving. Steering with the stick overrides it; releasing the arm switch stops everything.')) return;
   showAuto({available:true,mode:m}); autoAt=Date.now();
   try{ await fetch('/autosteer?mode='+m,{method:'POST'}); }catch(err){}
+};
+fb.onclick=async e=>{
+  const f=e.target.dataset.f; if(!f||e.target.disabled) return;
+  showAuto({available:true,follow:f}); autoAt=Date.now();
+  try{ await fetch('/autosteer?follow='+f,{method:'POST'}); }catch(err){}
 };
 async function pollState(){
   let d;
@@ -978,9 +989,13 @@ class Handler(BaseHTTPRequestHandler):
             recorder.paused = query == "on=0"
             print(f"recording {'stopped' if recorder.paused else 'started'} from the web page ({self.client_address[0]})", flush=True)
             return self._send(200, "application/json", json.dumps({"rec_paused": recorder.paused}).encode())
-        if path == "/autosteer" and query.startswith("mode=") and autosteer.set_mode(query[5:]):
-            print(f"autosteer -> {autosteer.mode} (from {self.client_address[0]})", flush=True)
-            return self._send(200, "application/json", json.dumps(autosteer.status()).encode())
+        if path == "/autosteer":
+            if query.startswith("mode=") and autosteer.set_mode(query[5:]):
+                print(f"autosteer -> {autosteer.mode} (from {self.client_address[0]})", flush=True)
+                return self._send(200, "application/json", json.dumps(autosteer.status()).encode())
+            if query.startswith("follow=") and autosteer.set_follow(query[7:]):
+                print(f"autosteer follow -> {autosteer.follow} (from {self.client_address[0]})", flush=True)
+                return self._send(200, "application/json", json.dumps(autosteer.status()).encode())
         view = query[2:] if query.startswith("v=") else None
         if path != "/view" or view not in ("ir", "color"):
             return self._send(404, "text/plain", b"not found")

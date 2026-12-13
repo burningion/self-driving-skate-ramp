@@ -55,6 +55,7 @@ PICTURES_STALE_S = 0.5      # no picture looked at for this long: send no taps (
 RAMP_MASK = "ramp_mask.json"
 RAMP_MODEL = "steering_model_ramp.json"
 RAMP_MARGIN_PX = 8          # the ramp's outlines are grown by this for the edge finding: the ramp shakes on the jack
+STREET_EDGE_M = 1.0         # in "street" follow mode, ride this far left of the right road/grass edge (m)
 
 
 def ramp_hidden(folder, h, w, margin=0):
@@ -156,12 +157,20 @@ class Geometry:
         hidden = self.hidden(mask.shape)
         return mask if hidden is None else mask & ~hidden
 
-    def measure(self, mask, roll_rad=0.0):
+    def measure(self, mask, roll_rad=0.0, right_edge_m=None):
         """{"edges": 0, 1 or 2, "offset": m, "heading": rad, "width": m or None, "why": why not, if edges is 0}"""
         ground, top = self._ground_for_roll(roll_rad)
-        usual = float(np.median(self.widths)) if len(self.widths) >= WIDTHS_NEEDED else None
         lines = pd.DataFrame([{"frame": 0, "paved_frac": float(mask.mean()),
                                **find_edges(mask, top, self.hidden(mask.shape))}])
+        if right_edge_m:
+            with np.errstate(invalid="ignore"):
+                g = to_geometry(lines, ground, False, right_edge_m=right_edge_m)[0].iloc[0]
+            edges, why = int(g.edges), str(g.why)
+            if not edges:
+                return {"edges": 0, "offset": np.nan, "heading": np.nan, "width": None, "why": why}
+            return {"edges": edges, "offset": float(g.offset_m), "heading": float(g.heading_rad),
+                    "width": None, "why": ""}
+        usual = float(np.median(self.widths)) if len(self.widths) >= WIDTHS_NEEDED else None
         with np.errstate(invalid="ignore"):
             g = to_geometry(lines, ground, False, usual)[0].iloc[0]
         edges, why = int(g.edges), str(g.why)
@@ -221,6 +230,7 @@ class Autosteer(threading.Thread):
         self.folder, self.say, self.log = folder, say, log or (lambda t, values: None)
         self.stop = stop or threading.Event()
         self.mode = mode if mode in ("off", "shadow") else "shadow"     # "off", "shadow" or "on"; never starts "on"
+        self.follow = "sidewalk"            # "sidewalk" (centre between edges) or "street" (STREET_EDGE_M from right edge)
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._looked_at = -1e9              # when a picture was last looked at (with or without a result)
         self.problem = "starting"           # why it can't work, or None once it can
@@ -249,7 +259,19 @@ class Autosteer(threading.Thread):
         with self._lock:
             self.mode = mode
             self._est = None                # start afresh when switched on
+            self._seen = []
             self._view, self.mask = {}, None
+        return True
+
+    def set_follow(self, follow):
+        if follow not in ("sidewalk", "street"):
+            return False
+        with self._lock:
+            if follow != self.follow:
+                self.follow = follow
+                self._est = None            # drop old sidewalk/street lock: steer straight until new edge agrees
+                self._seen = []
+                self._view = {}
         return True
 
     def picture(self, t, bgr):
@@ -323,7 +345,8 @@ class Autosteer(threading.Thread):
                    "sure": bool(est.sure), "want": int(ctl.want(est)), "target": float(ctl.aim(est)),
                    "speed": float(est.v), "blind_s": float(est.blind_s),
                    "tap": int(tap), "steering": bool(msg.get("auto")),
-                   "roll_dyn": float(self._roll_dyn), "with_ramp": bool(with_ramp)}
+                   "roll_dyn": float(self._roll_dyn), "with_ramp": bool(with_ramp),
+                   "street_mode": bool(self.follow == "street")}
             self._view.update(now, at=time.monotonic())
         for z in seen:                      # into the recording, at the picture's own time
             self.log(z["t"], {"seen_edges": z["edges"], "seen_offset": z["offset"], "seen_heading": z["heading"],
@@ -335,27 +358,34 @@ class Autosteer(threading.Thread):
             if self.mode == "on" and time.monotonic() - self._view.get("at", time.monotonic()) > 5.0:
                 self.mode = "shadow"        # control_steering.py has stopped: ON has to be asked for again
                 self.say("autosteer -> shadow (control_steering.py has stopped)")
-            v, mode, problem, with_ramp = dict(self._view), self.mode, self.problem, self._with_ramp
+            v, mode, follow, problem, with_ramp = dict(self._view), self.mode, self.follow, self.problem, self._with_ramp
             p = (self._p_ramp if with_ramp else self._p) if self._p else None
-        out = {"mode": mode, "available": problem is None}
+        out = {"mode": mode, "follow": follow, "available": problem is None}
         if problem:
             out["text"] = f"autosteer: {problem}"
         elif mode == "off":
             out["text"] = "autosteer off"
         else:
             side = lambda x, unit, n: f"{abs(x):.{n}f} {unit} {'right' if x > 0 else 'left'}"
+            edge_lbl = "right edge" if follow == "street" else f"{v.get('seen_edges', 0)} edge{'s' * (v.get('seen_edges') != 1)}"
             seen = (f"camera: {side(v['seen_offset'] * 100, 'cm', 0)}, {side(v['seen_heading'] / DEG, 'deg', 1)}"
-                    f" ({v['seen_edges']} edge{'s' * (v['seen_edges'] != 1)})" if v.get("seen_edges")
+                    f" ({edge_lbl})" if v.get("seen_edges")
                     else f"camera: no result ({v.get('seen_why') or 'no pictures yet'})")
-            tag = f"{mode}, ramp" if with_ramp else mode
-            lines = [f"autosteer ({tag}, {self._rate:.0f} pictures/s)", seen]
+            tags = [mode]
+            if follow == "street":
+                tags.append(f"street {STREET_EDGE_M:.1f}m")
+            if with_ramp:
+                tags.append("ramp")
+            lines = [f"autosteer ({', '.join(tags)}, {self._rate:.0f} pictures/s)", seen]
             if time.monotonic() - v.get("at", -1e9) > 1.0:
                 lines.append("estimate: waiting for control_steering.py")
             elif not v["sure"]:
-                lines.append("estimate: not sure where the sidewalk is; steers straight")
+                where = "the right edge" if follow == "street" else "the sidewalk"
+                lines.append(f"estimate: not sure where {where} is; steers straight")
             else:
                 roll_txt = f", roll comp {v.get('roll_dyn', 0.0) / DEG:+.1f} deg" if abs(v.get("roll_dyn", 0.0)) >= 0.5 * DEG else ""
-                lines.append(f"estimate: {side(v['offset'] * 100, 'cm', 0)} of centre, pointing {side(v['heading'] / DEG, 'deg', 1)},"
+                ref = f"of {STREET_EDGE_M:.1f}m line" if follow == "street" else "of centre"
+                lines.append(f"estimate: {side(v['offset'] * 100, 'cm', 0)} {ref}, pointing {side(v['heading'] / DEG, 'deg', 1)},"
                              f" steering {side(v['steer'] / DEG, 'deg', 1)}{roll_txt}")
             if mode == "on" and time.monotonic() - v.get("at", -1e9) <= 1.0:
                 lines.append("STEERING" if v["steering"] else "not steering now: hold the arm switch and drive, without steering")
@@ -404,14 +434,17 @@ class Autosteer(threading.Thread):
                 t, roll_rad, bgr = pic
                 if not times:
                     self.hidden = ramp_hidden(self.folder, *bgr.shape[:2])
-                conn.send_bytes(struct.pack("<dfHH", t, roll_rad, *bgr.shape[:2]) + bgr.tobytes())
+                with self._lock:
+                    follow = self.follow
+                right_edge_m = STREET_EDGE_M if follow == "street" else 0.0
+                conn.send_bytes(struct.pack("<dfHHf", t, roll_rad, *bgr.shape[:2], right_edge_m) + bgr.tobytes())
                 if not conn.poll(3.0):
                     raise RuntimeError("the sidewalk network stopped answering")
                 z, bits = conn.recv()
                 times.append(time.monotonic())
                 self._looked_at = times[-1]
                 with self._lock:
-                    if self.mode == "off":
+                    if self.mode == "off" or self.follow != follow:
                         continue
                     self.mask = np.unpackbits(np.frombuffer(bits, np.uint8))[:bgr.shape[0] * bgr.shape[1]].reshape(bgr.shape[:2]).astype(bool)
                     if len(times) > 1:
@@ -448,9 +481,9 @@ def serve(folder, fd):
             data = conn.recv_bytes()
         except EOFError:
             return
-        t, roll_rad, h, w = struct.unpack_from("<dfHH", data)
-        mask = geometry.visible(net.mask(np.frombuffer(data, np.uint8, offset=16).reshape(h, w, 3)))
-        conn.send((geometry.measure(mask, roll_rad), np.packbits(mask).tobytes()))
+        t, roll_rad, h, w, right_edge_m = struct.unpack_from("<dfHHf", data)
+        mask = geometry.visible(net.mask(np.frombuffer(data, np.uint8, offset=20).reshape(h, w, 3)))
+        conn.send((geometry.measure(mask, roll_rad, right_edge_m or None), np.packbits(mask).tobytes()))
 
 
 def main():
